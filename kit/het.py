@@ -2,21 +2,27 @@
 """Acceptance-kit lifecycle for the two-machine pipeline (A stage 0, B stage 1).
 
 Everything cluster-specific comes from the environment (see
-cluster.env.example). Same engine flags as the measured runs:
-TP=2 x PP=2, ray executor, partition 28,20 (A3B) / 32,32 (32B),
+cluster.env.example). Engine flags of the measured runs: ray executor,
 max-num-batched-tokens 4096, max-num-seqs 64, max-model-len 16384,
-prefix caching, gpu-memory-utilization 0.90.
+gpu-memory-utilization 0.90, prefix caching on (--no-prefix-cache for the
+12-cell runs). Default topology per model (README 1.2):
+
+  --model q8   Qwen3-8B,  --tp 1 --pp 2, 20,16   (PP2: one GPU per machine;
+               GPUS_A = one GPU, B_NUM_GPUS=1)  <- main line
+  --model a3b  Qwen3-30B-A3B, --tp 2 --pp 2, 28,20 (PP2xTP2); --tp 1 --pp 4 = PP4
+  --model d32  Qwen3-32B, --tp 2 --pp 2, 32,32
 
   het.py up                      # (re)build the ray cluster A head + B
-  het.py start --best            # ours (round 6): link + int4 + merge,
-                                 #   Model Runner V2, --tok-tail
-  het.py start --best-tpc        # + TP-C pred (strict ITL p95 tails)
+  het.py start --model q8 --tp 1 --best    # ours (PP2, Qwen3-8B)
+  het.py start --best            # ours: link + int4 + merge + Model Runner V2
+                                 #   + tok-tail  (A3B, PP2xTP2)
+  het.py start --best-tpc        # --best + TP-C (strict ITL tails, -20..25% throughput)
   het.py start                   # native vLLM (all hetvllm features off)
-  het.py start --runner v2       # native vLLM with Model Runner V2 forced
+  het.py start --runner v1|v2    # native vLLM with the model runner forced
   het.py start --best --model d32      # Qwen3-32B, 32,32
   het.py start --best --tp 1 --pp 4    # PP4: A0, A1 | B0, B1 (14/14/10/10)
-  het.py start --best --link-sync     # ablation control: synchronous link
-  het.py start ... --prof t15:55 --prof-cuda-only   # bubble window (§7)
+  het.py start --best --link-sync      # ablation control: synchronous link
+  het.py start ... --prof t15:55 --prof-cuda-only   # bubble window (README 3.4)
   het.py wait | stop
   het.py tc set 250 | tc clear   # symmetric egress shaping, verified
   het.py pull-prof DIR           # collect both machines' profiler traces
@@ -249,15 +255,15 @@ def main():
     p.add_argument("--pp", type=int, default=2)
     p.add_argument("--model", default="a3b", choices=("a3b", "d32", "q8"))
     p.add_argument("--partition", default=None,
-                   help="A,B layer split (default 28,20 a3b / 32,32 d32 / "
-                        "20,16 q8)")
+                   help="layer split, A first (default: 28,20 a3b / 32,32 d32 / "
+                        "20,16 q8 / 14,14,10,10 a3b PP4; 24,12 suits q8 at >=250 Mbps)")
     p.add_argument("--tpc-gate-ms", type=float, default=None)
     p.add_argument("--link", action="store_true")
     p.add_argument("--codec", default="bf16", choices=("bf16", "int8", "int4"))
     p.add_argument("--merge", action="store_true")
     p.add_argument("--net-bw", type=float, default=26,
-                   help="link bandwidth estimate MB/s; 0 disables the TP-D "
-                        "chunk cap when TP-C is off")
+                   help="link bandwidth estimate MB/s; 0 disables the network-aware "
+                        "chunk cap (--best uses 0; the default 26 is only for TP-C)")
     p.add_argument("--no-prefix-cache", action="store_true")
     p.add_argument("--net-tgt-ms", type=float, default=150)
     p.add_argument("--tpc", default=None, choices=("auto", "pred"))

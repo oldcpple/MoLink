@@ -1,0 +1,5 @@
+{
+ "p1": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of the Netherlands is Amsterdam. The capital of Belgium is Brussels. The capital of Portugal is Lisbon. The capital of Switzerland is Bern. The capital of Austria is Vienna. The capital of Sweden is",
+ "p2": "\n    if n == 0:\n        return 0\n    elif n == 1:\n        return 1\n    else:\n        return fibonacci(n-1) + fibonacci(n-2)\n\ndef main():\n    n = int(input(\"Enter a number: \"))\n    print(fibonacci(n))\n\nif __",
+ "p3": " that the boiling point of water is lower. Is this statement correct? Also, can you explain why the boiling point of water decreases with altitude?\n\nYes, the statement is correct. The boiling point of water decreases with altitude because atmospheric pressure decreases as altitude increases. At higher altitudes, the atmospheric pressure is lower, so"
+}

@@ -26,10 +26,10 @@ index 8bd6e92157..407f54ce81 100644
  
 diff --git a/vllm/distributed/pp_link.py b/vllm/distributed/pp_link.py
 new file mode 100644
-index 0000000000..c4dc903e74
+index 0000000000..7e5b274759
 --- /dev/null
 +++ b/vllm/distributed/pp_link.py
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,919 @@
 +"""hetvllm-fork (pp2): link-scheduled PP transport for the cross-machine hop.
 +
 +Replaces the NCCL isend/irecv tensor-dict path between pipeline stages with
@@ -168,6 +168,12 @@ index 0000000000..c4dc903e74
 +        self.group = (int(os.environ.get("HETVLLM_PP_LINK_INT4_GROUP", "32")
 +                         or 32) if mode == "int4" else 64)
 +
++    @staticmethod
++    def _q(y: torch.Tensor, qmax: int) -> torch.Tensor:
++        """Quantize y = x / scale (|y| <= qmax) to integers in [-qmax, qmax],
++        rounding to nearest."""
++        return y.clamp(-qmax, qmax).round()
++
 +    def cpu_need(self, numel: int) -> int:
 +        if self.mode == "bf16":
 +            return numel * 2
@@ -199,12 +205,12 @@ index 0000000000..c4dc903e74
 +        amax = x.abs().amax(dim=-1) + 1e-8
 +        if self.mode == "int4":
 +            scale = (amax / 7.0)
-+            q = (x / scale.unsqueeze(-1)).clamp(-7, 7).to(torch.int32) & 0xF
++            q = self._q(x / scale.unsqueeze(-1), 7).to(torch.int32) & 0xF
 +            pairs = q.reshape(-1, 2)
 +            body = (pairs[:, 0] | (pairs[:, 1] << 4)).to(torch.uint8)
 +        else:
 +            scale = (amax / 127.0)
-+            body = (x / scale.unsqueeze(-1)).clamp(-127, 127).to(
++            body = self._q(x / scale.unsqueeze(-1), 127).to(
 +                torch.int8).view(torch.uint8).reshape(-1)
 +        sc = scale.to(torch.float16).view(torch.uint8).reshape(-1)
 +        ns = sc.numel()

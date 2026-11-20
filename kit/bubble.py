@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Bubble rate per GPU from torch-profiler chrome traces (EVALUATION §7).
+"""Bubble rate per GPU from torch-profiler chrome traces (README 3.4, 5.2).
 
   bubble = 1 - |union of model-kernel intervals| / span
 

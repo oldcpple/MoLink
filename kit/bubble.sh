@@ -1,5 +1,5 @@
 #!/bin/bash
-# Bubble-rate driver (EVALUATION §7): one fresh engine per window, torch
+# Bubble-rate driver (README 3.4, 5.2): one fresh engine per window, torch
 # profiler on GPU kernels only, saturating fixed_mix workload sent at t=0.
 #
 #   set -a; . ./cluster.env; set +a
@@ -7,14 +7,16 @@
 #   python bubble.py --clip 2:32 $HET_RESULTS/bubble/TAG/prof [...]
 #   python nccl_split.py --clip 2:32 $HET_RESULTS/bubble/TAG/prof
 #
-# TP2xPP2, Qwen3-30B-A3B (§7.2):
+# PP2, one 4090 + one 3090, Qwen3-8B (README 3.4; GPUS_A=<one GPU>, B_NUM_GPUS=1):
+#   export MIX_X=3
+#   bash bubble.sh native_250 250 --model q8 --tp 1
+#   bash bubble.sh nativev1_250 250 --model q8 --tp 1 --runner v1
+#   bash bubble.sh ours_250 250 --model q8 --tp 1 --best
+#   bash bubble.sh ours24_250 250 --model q8 --tp 1 --best --partition 24,12
+# PP2xTP2, Qwen3-30B-A3B (README 5.2):
 #   bash bubble.sh native_250 250
 #   bash bubble.sh nativev2_250 250 --runner v2
 #   bash bubble.sh ours_250 250 --best-tpc
-# PP2, one 4090 + one 3090, Qwen3-8B (§7.4; GPUS_A=<one GPU>, B_NUM_GPUS=1):
-#   MIX_X=3 bash bubble.sh q8_native_250 250 --model q8 --tp 1
-#   MIX_X=3 bash bubble.sh q8_nativev1_250 250 --model q8 --tp 1 --runner v1
-#   MIX_X=3 bash bubble.sh q8_ours_250 250 --model q8 --tp 1 --best --partition 24,12
 #
 # The profiler window is seconds 15..55 after each worker's first busy step;
 # analyse only the steady seconds 2..32 of it (--clip 2:32): stopping the

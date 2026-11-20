@@ -7,9 +7,9 @@ overall and per band, plus the sat_long@0.5@250 SLO run (goodput, requests
 passing, TTFT p50, raw out tok/s).
 
   python ablate_tab.py --pfx ab --base natv1 --tags nat2,best,bestsync [--csv out.csv]
-  python ablate_tab.py --runs ../data/round6 --base r6:natv1 --tags r6:LQM2t   # shipped data
-  tags/base may carry their own prefix as "pfx:tag" (e.g. --base r6:natv1
-  --tags ab:best,r6:LQM2t) to mix runs from several matrices.
+  python ablate_tab.py --runs ../data/round6 --base q9a:nat2c --tags q10a:LQM2t   # shipped data (README 3.6)
+  tags/base may carry their own prefix as "pfx:tag" (e.g. --base q9a:nat2c
+  --tags ab:best,q10a:LQM2t) to mix runs from several matrices.
 """
 from __future__ import annotations
 
@@ -23,16 +23,17 @@ from pathlib import Path
 R = Path(os.environ.get("HET_RESULTS", "./results")).resolve() / "runs"
 BANDS = [100, 250, 1000]
 CELLS = ["dec4", "dec32", "pre8192", "mix"]
-CONFIGS = [  # tag, description (what is ON)
-    ("nat", "原生 vLLM"),
-    ("nat_moe0", "原生，去掉 MoE 调参"),
-    ("tpc", "原生 + TP-C（NCCL 传输）"),
-    ("L", "+ pp_link（bf16，两个向量）"),
-    ("LQ", "+ int4 编码"),
-    ("LQM", "+ 残差合并"),
-    ("full", "+ TP-C = 终版（--best）"),
-    ("full_noQ", "终版去掉 int4（bf16 合并）"),
-    ("full_noM", "终版去掉合并（int4 两个向量）"),
+CONFIGS = [  # tag, description (what is ON); the configs of README 3.6 (Qwen3-8B PP2)
+    ("natv1", "原生，强制 V1 执行器"),
+    ("nat2c", "原生默认（稠密模型 = V2）"),
+    ("nat2t", "原生 V2 + tok-tail"),
+    ("L2t", "+ pp_link（bf16，两个向量）"),
+    ("LM2t", "+ 合并（bf16）"),
+    ("LQ2t", "pp_link + int4（不合并）"),
+    ("LQM2t", "pp_link + int4 + 合并 = --best"),
+    ("LQM2ts", "--best，同步链路"),
+    ("LQM2nt", "--best，不加 tok-tail"),
+    ("full2t", "--best + TP-C（--best-tpc）"),
 ]
 
 

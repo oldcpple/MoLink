@@ -1,0 +1,21 @@
+{
+ "offered": 0.5,
+ "goodput": 0.183,
+ "good_frac": 0.361,
+ "per_cls": {
+  "long": "56/155"
+ },
+ "n": 155,
+ "out_tok": 19838,
+ "out_tps_dur": 64.7,
+ "in_tok": 917504,
+ "done": 153,
+ "ttft_p50_long": 2573.0,
+ "ttft_p95_long": 5318.0,
+ "itlp95_max_long": 1366.7,
+ "trace": "sat_long",
+ "rate": 0.5,
+ "dur": 300.0,
+ "wall": 306.6,
+ "out_tps_wall": 64.7
+}

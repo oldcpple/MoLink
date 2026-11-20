@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Where the non-model time goes, per NCCL kernel kind (round-6 bubble runs).
+"""Where the non-model time goes, per NCCL kernel kind (bubble runs).
 
 For each GPU trace: share of the window covered by model kernels, by each
 NCCL kind (Broadcast / SendRecv / AllReduce / AllGather / other NCCL, union

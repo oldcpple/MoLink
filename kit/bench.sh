@@ -1,10 +1,15 @@
 #!/bin/bash
-# One-shot paired benchmark: ours (het.py start --best) vs native
-# vLLM, back-to-back in one window, identical workloads.
+# One-shot paired acceptance benchmark: ours (het.py start --best) vs native
+# vLLM, back-to-back in one window, identical workloads: 4 bandwidths x 10
+# cells + the 250 Mbps overload run (the "40-cell" matrix of README 5).
 #
 #   set -a; . ./cluster.env; set +a
 #   bash bench.sh [a3b|d32]            # ~2 h (a3b), longer for d32
 #
+# Models: a3b = Qwen3-30B-A3B, PP2xTP2, 28,20; d32 = Qwen3-32B, 32,32.
+# (The main line, PP2 with Qwen3-8B on one GPU per machine, is a 12-cell
+# matrix with prefix caching off: use ablate.sh with the configs of
+# README 3.6 instead - see REPRODUCE 4c.)
 # A3B also runs native vLLM a second time with Model Runner V2 forced on
 # (vLLM picks V1 for MoE models; V2 is a launch flag, no code change) so
 # ours is compared against both (NATIVE_V2=0 skips it). Dense Qwen3 (32B)
@@ -14,7 +19,7 @@
 # a faster "healthy" is a zombie engine still bound to the port) -> tc 250
 # verify -> [ours: greedy capture vs native] -> 4 bandwidths x 10 cells ->
 # sat_long@0.5@250 SLO run -> stop. Results in $HET_RESULTS/runs, summary
-# table printed at the end (accept_tab.py) and figures via make_figs.py.
+# table printed at the end (accept_tab.py).
 set -u
 cd "$(dirname "$0")"
 MODEL=${1:-a3b}
@@ -110,6 +115,6 @@ clean
 $PY het.py tc clear >/dev/null
 $PY accept_tab.py "$OT" "$NT"
 [ -e "$R/${NT}_v2_dec1_100.json" ] && $PY accept_tab.py "$OT" "${NT}_v2"
-$PY ../make_figs.py --runs "$R" --ours "$OT" --native "$NT" --out "$RES" \
-  --title "$MODEL"
+# The tables above are the result. make_figs.py only redraws the shipped
+# data in data (README figures); it does not read $RES.
 echo "ALL-DONE $(date +%T)"

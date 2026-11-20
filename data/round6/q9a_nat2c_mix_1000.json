@@ -1,0 +1,25 @@
+{
+ "offered": 1.0,
+ "goodput": 0.0,
+ "good_frac": 0.0,
+ "per_cls": {
+  "long": "0/24",
+  "short": "0/48"
+ },
+ "n": 72,
+ "out_tok": 27648,
+ "out_tps_dur": 385.6,
+ "in_tok": 213504,
+ "done": 72,
+ "ttft_p50_long": 25637.0,
+ "ttft_p95_long": 50514.0,
+ "itlp95_max_long": 1886.6,
+ "ttft_p50_short": 54116.0,
+ "ttft_p95_short": 55008.0,
+ "itlp95_max_short": 43.1,
+ "trace": "fixed_mix",
+ "rate": 1.0,
+ "dur": 45.0,
+ "wall": 71.7,
+ "out_tps_wall": 385.6
+}

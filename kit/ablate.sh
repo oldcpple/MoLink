@@ -1,24 +1,25 @@
 #!/bin/bash
-# Ablation driver (EVALUATION §5, REPRODUCE §4c): one fresh engine per config,
+# Ablation driver (README 3.6, REPRODUCE 5): one fresh engine per config,
 # identical cells in identical order, prefix caching off:
 #   bands 100/250/1000 x {dec4, dec32, pre8192, mix}  +  sat_long@0.5@250 SLO
 #
 #   set -a; . ./cluster.env; set +a
 #   bash ablate.sh cfg.txt [PFX]       # cfg.txt: one "tag het.py-start-flags" per line
-#   python ablate_tab.py --pfx PFX --base natv1 --tags nat2,best,...
+#   python ablate_tab.py --pfx PFX --base nat2c --tags natv1,nat2t,...,LQM2t
 #
-# Example cfg.txt (the configs of EVALUATION §5):
-#   natv1
-#   nat2       --runner v2
-#   nat2t      --runner v2 --tok-tail
-#   L2t        --link --codec bf16 --net-bw 0 --runner v2 --tok-tail
-#   LQ2t       --link --codec int4 --net-bw 0 --runner v2 --tok-tail
-#   LM2t       --link --codec bf16 --merge --net-bw 0 --runner v2 --tok-tail
-#   best       --best
-#   bestsync   --best --link-sync
-#   besttpc    --best-tpc
-# "Native without MoE tuning" = move fused_moe/configs/E=128,N=384,*.json
-# away on both machines before that config and back afterwards.
+# cfg.txt for the main line (PP2, Qwen3-8B, one GPU per machine; GPUS_A = one
+# GPU, B_NUM_GPUS=1). The same list without "--model q8 --tp 1" is the A3B
+# (PP2xTP2) ablation; baseline for dense models = nat2c (their default is V2):
+#   nat2c    --model q8 --tp 1
+#   natv1    --model q8 --tp 1 --runner v1
+#   nat2t    --model q8 --tp 1 --tok-tail
+#   L2t      --model q8 --tp 1 --link --codec bf16 --net-bw 0 --runner v2 --tok-tail
+#   LM2t     --model q8 --tp 1 --link --codec bf16 --merge --net-bw 0 --runner v2 --tok-tail
+#   LQ2t     --model q8 --tp 1 --link --codec int4 --net-bw 0 --runner v2 --tok-tail
+#   LQM2t    --model q8 --tp 1 --best
+#   LQM2ts   --model q8 --tp 1 --best --link-sync
+#   LQM2nt   --model q8 --tp 1 --link --codec int4 --merge --net-bw 0 --runner v2
+#   full2t   --model q8 --tp 1 --best-tpc
 # Results: $HET_RESULTS/runs/{PFX}_{tag}_{cell}_{band}.json (+ .reqs.json),
 # greedy capture $HET_RESULTS/{PFX}_{tag}_gen_fixed.json.
 set -u

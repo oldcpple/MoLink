@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 590" width="1040" height="590" font-family="Helvetica, Arial, 'DejaVu Sans', sans-serif">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker></defs>
+<rect x="0" y="0" width="1040" height="590" rx="0" fill="#ffffff" stroke="#ffffff" stroke-width="0" />
+<rect x="28" y="44" width="300" height="326" rx="12" fill="#f3f8fd" stroke="#0b5cad" stroke-width="1.6" />
+<path d="M28,56 a12,12 0 0 1 12,-12 h276 a12,12 0 0 1 12,12 v34 h-300 z" fill="#0b5cad"/>
+<text x="44" y="68" font-size="15" fill="#fff" font-weight="bold" text-anchor="start" >Machine A</text>
+<text x="312" y="68" font-size="13" fill="#fff" font-weight="normal" text-anchor="end" >1 × RTX 4090 (24 GB)</text>
+<rect x="712" y="44" width="300" height="326" rx="12" fill="#fdf6f2" stroke="#c2410c" stroke-width="1.6" />
+<path d="M712,56 a12,12 0 0 1 12,-12 h276 a12,12 0 0 1 12,12 v34 h-300 z" fill="#c2410c"/>
+<text x="728" y="68" font-size="15" fill="#fff" font-weight="bold" text-anchor="start" >Machine B</text>
+<text x="996" y="68" font-size="13" fill="#fff" font-weight="normal" text-anchor="end" >1 × RTX 3090 (24 GB)</text>
+<rect x="46" y="96" width="264" height="50" rx="6" fill="#fff" stroke="#d0d7de" stroke-width="1.1" />
+<text x="58" y="117" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >API server + scheduler</text>
+<text x="58" y="135" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >--tok-tail: lean control plane</text>
+<rect x="46" y="156" width="264" height="110" rx="6" fill="#fff" stroke="#0b5cad" stroke-width="1.4" />
+<text x="58" y="177" font-size="13" fill="#0b5cad" font-weight="bold" text-anchor="start" >Stage 0 · layers 0 – 19</text>
+<text x="58" y="195" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >Model Runner V2, 3 batches in flight</text>
+<rect x="58.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="82.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="106.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="130.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="154.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="178.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="202.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="226.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="250.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<rect x="274.0" y="208" width="21.0" height="22" rx="2" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1" />
+<text x="178.0" y="249" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="middle" >20 transformer layers (bf16)</text>
+<rect x="46" y="276" width="264" height="80" rx="6" fill="#fff" stroke="#d0d7de" stroke-width="1.1" />
+<text x="58" y="297" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >Boundary encoder (on GPU)</text>
+<text x="58" y="316" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >s = h + r   (merge two vectors into one)</text>
+<text x="58" y="334" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >s → int4, group 32 + fp16 scale</text>
+<text x="58" y="350" font-size="11" fill="#1f2328" font-weight="normal" text-anchor="start" ></text>
+<rect x="730" y="96" width="264" height="62" rx="6" fill="#fff" stroke="#d0d7de" stroke-width="1.1" />
+<text x="742" y="117" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >Boundary decoder (on GPU)</text>
+<text x="742" y="136" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >int4 → bf16, sliced; residual := 0</text>
+<text x="742" y="152" font-size="11" fill="#1f2328" font-weight="normal" text-anchor="start" ></text>
+<rect x="730" y="168" width="264" height="110" rx="6" fill="#fff" stroke="#c2410c" stroke-width="1.4" />
+<text x="742" y="189" font-size="13" fill="#c2410c" font-weight="bold" text-anchor="start" >Stage 1 · layers 20 – 35</text>
+<text x="742" y="207" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >same runner, same CUDA graphs</text>
+<rect x="742.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="772.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="802.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="832.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="862.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="892.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="922.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<rect x="952.0" y="220" width="27.0" height="22" rx="2" fill="#fbe3d6" stroke="#c2410c" stroke-width="1" />
+<text x="862.0" y="261" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="middle" >16 transformer layers (bf16)</text>
+<rect x="730" y="288" width="264" height="68" rx="6" fill="#fff" stroke="#d0d7de" stroke-width="1.1" />
+<text x="742" y="309" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >LM head + sampling</text>
+<text x="742" y="328" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="start" >samples the next token ids</text>
+<text x="742" y="344" font-size="11" fill="#1f2328" font-weight="normal" text-anchor="start" ></text>
+<rect x="340" y="44" width="360" height="326" rx="12" fill="#fafbfc" stroke="#d0d7de" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="520.0" y="70" font-size="14" fill="#1f2328" font-weight="bold" text-anchor="middle" >WAN link</text>
+<text x="520.0" y="88" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="middle" >tc-shaped to 100 / 250 / 500 / 1000 Mbps</text>
+<text x="520.0" y="124" font-size="12.5" fill="#0b5cad" font-weight="bold" text-anchor="middle" >pp_link (ZMQ over TCP), A → B</text>
+<polygon points="354,142 670,142 670,136 686,150 670,164 670,158 354,158" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1.2" stroke-linejoin="round"/>
+<text x="364" y="154" font-size="11" fill="#0b5cad" font-weight="bold" text-anchor="start" >hi lane: decode steps</text>
+<polygon points="354,178 670,178 670,172 686,186 670,200 670,194 354,194" fill="#eef2f6" stroke="#8c959f" stroke-width="1.2" stroke-linejoin="round"/>
+<text x="364" y="190" font-size="11" fill="#57606a" font-weight="bold" text-anchor="start" >lo lane: prefill steps, 32 KiB slices</text>
+<text x="520.0" y="216" font-size="11" fill="#57606a" font-weight="normal" text-anchor="middle" >hi preempts lo at slice boundaries; 8 MB ack window</text>
+<rect x="362" y="228" width="316" height="56" rx="6" fill="#fff" stroke="#0b5cad" stroke-width="1.2" />
+<text x="520.0" y="246" font-size="11.5" fill="#1f2328" font-weight="normal" text-anchor="middle" >one message per step: JSON header + payload</text>
+<text x="520.0" y="263" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="middle" >1 merged vector per token:</text>
+<text x="520.0" y="278" font-size="12" fill="#0b5cad" font-weight="bold" text-anchor="middle" >2,048 B int4 + 256 B scales = 2,304 B</text>
+<line x1="686" y1="306" x2="354" y2="306" stroke="#8c959f" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+<text x="520.0" y="298" font-size="11.5" fill="#57606a" font-weight="normal" text-anchor="middle" >sampled token ids, B → A</text>
+<text x="520.0" y="328" font-size="11" fill="#8c959f" font-weight="normal" text-anchor="middle" >a few bytes per request</text>
+<text x="520.0" y="348" font-size="10.5" fill="#8c959f" font-weight="normal" text-anchor="middle" >A waits for it only before the next decode of that request</text>
+<polyline points="310,316 334,316 334,150 354,150" fill="none" stroke="#0b5cad" stroke-width="1.6" stroke-linejoin="round"/>
+<polyline points="334,186 354,186" fill="none" stroke="#0b5cad" stroke-width="1.6" stroke-linejoin="round"/>
+<circle cx="334" cy="186" r="3" fill="#0b5cad"/>
+<polyline points="686,150 706,150 706,127 730,127" fill="none" stroke="#0b5cad" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arr)"/>
+<polyline points="686,186 706,186 706,150" fill="none" stroke="#0b5cad" stroke-width="1.6" stroke-linejoin="round"/>
+<circle cx="706" cy="150" r="3" fill="#0b5cad"/>
+<rect x="28" y="396" width="984" height="176" rx="12" fill="#fff" stroke="#d0d7de" stroke-width="1.2" />
+<text x="46" y="422" font-size="14" fill="#1f2328" font-weight="bold" text-anchor="start" >Bytes crossing the WAN per token  (Qwen3-8B, hidden = 4096)</text>
+<text x="236" y="462" font-size="13" fill="#c2410c" font-weight="bold" text-anchor="end" >Native vLLM</text>
+<text x="236" y="479" font-size="11" fill="#57606a" font-weight="normal" text-anchor="end" >NCCL + gloo metadata</text>
+<rect x="248" y="442" width="318.0" height="28" rx="4" fill="#fbe3d6" stroke="#c2410c" stroke-width="1.2" />
+<rect x="570.0" y="442" width="318.0" height="28" rx="4" fill="#fbe3d6" stroke="#c2410c" stroke-width="1.2" />
+<text x="408.0" y="461" font-size="12" fill="#c2410c" font-weight="bold" text-anchor="middle" >hidden_states, bf16</text>
+<text x="728.0" y="461" font-size="12" fill="#c2410c" font-weight="bold" text-anchor="middle" >residual, bf16</text>
+<text x="902" y="461" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >16,384 B</text>
+<text x="236" y="516" font-size="13" fill="#0b5cad" font-weight="bold" text-anchor="end" >Ours (--best)</text>
+<text x="236" y="533" font-size="11" fill="#57606a" font-weight="normal" text-anchor="end" >merge + int4 + pp_link</text>
+<rect x="248" y="496" width="90.0" height="28" rx="4" fill="#d7e7f8" stroke="#0b5cad" stroke-width="1.2" />
+<text x="352.0" y="515" font-size="13" fill="#1f2328" font-weight="bold" text-anchor="start" >2,304 B   =  0.14 ×</text>
+<text x="352.0" y="534" font-size="10.5" fill="#57606a" font-weight="normal" text-anchor="start" >computed from the codec format; measured on Qwen3-30B-A3B: 0.14 × (§5.1)</text>
+<text x="248" y="556" font-size="10.5" fill="#8c959f" font-weight="normal" text-anchor="start" >native: 2 vectors × 4096 × 2 B;  ours: 4096 × 0.5 B + 128 groups × 2 B</text>
+</svg>

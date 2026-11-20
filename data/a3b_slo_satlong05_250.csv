@@ -1,9 +1,8 @@
-metric,ours,native
-goodput,0.506,0.0
-good_frac,0.987,0.0
-n,155,155
-out_tps_wall,65.5,49.6
-wall,302.3,399.9
-ttft_p50_long,994.0,49223.0
-ttft_p95_long,1812.0,91545.0
-itlp95_max_long,19.8,1671.4
+metric,ours,native,native_v2
+pass,153,0,6
+n,155,155,155
+ttft_p50_s,0.99,49.22,8.98
+ttft_p95_s,1.81,91.55,18.51
+worst_itl_p95_ms,318.6,1672.9,2305.4
+out_tps,65.5,49.6,62.4
+wall_s,302.3,399.9,316.1

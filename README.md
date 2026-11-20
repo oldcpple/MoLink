@@ -17,8 +17,8 @@ slow link (100 Mbps – 1 Gbps), the activation transfer between stages dominate
 
 | Technique | What it does |
 |---|---|
-| **`pp_link`** | Cross-machine PP transport over ZMQ instead of NCCL `isend/irecv`: 32 KiB framing, two priority classes (decode can overtake in-flight prefill bytes), per-direction ack-window backpressure, fully asynchronous send/receive. |
-| **int4 boundary encoding** | Stage-boundary activations are group-quantized to int4 (int8 also available). |
+| **`pp_link`** | Cross-machine PP transport over ZMQ instead of NCCL `isend/irecv`: 32 KiB framing, two priority classes, asynchronous send/receive. Alone it is ~1.01× stock; it is the carrier for the two byte-reduction techniques below. |
+| **int4 boundary encoding** | Stage-boundary activations are group-quantized to int4 with round-to-nearest (int8 also available). |
 | **Residual merging** | Only `s = h + r` crosses the link; the next stage recovers `RMSNorm(s)` exactly with a fused add+RMSNorm. Together with int4, cross-machine bytes drop to 0.14× of stock. |
 | **Model Runner V2** | Use upstream's V2 executor so decode no longer serializes across the two stages. |
 | **Control-plane trimming** (`--tok-tail`) | The scheduler stops re-sending full prompt+output token lists for requests not scheduled in the previous step. |
@@ -28,19 +28,29 @@ Every change is off unless a `HETVLLM_*` environment variable is set, so without
 
 ## Results (headline)
 
-Testbed: A = 2×RTX 4090, B = 2×RTX 3090, link throttled with `tc`. Same machines, same split, same time window as the stock-vLLM baseline.
+Testbed: A = 4090 side, B = 3090 side, link throttled with `tc` to 100 / 250 / 500 / 1000 Mbps. Every baseline is stock vLLM on the same machines, the same split and the same code, measured in the same time window.
+
+**Main line, PP2 (1×RTX 4090 | 1×RTX 3090, Qwen3-8B, 20/16 layer split)**
+
+| Metric | Result |
+|---|---|
+| 12 paired tests (4 workloads × 100/250/1000 Mbps), geometric mean vs stock | **1.97×** (100 / 250 / 1000 Mbps: 3.61× / 1.83× / 1.16×) |
+| Overload at 250 Mbps (300 s of arrivals, 155 requests) meeting all latency targets | 109 / 155 (`--best`), 151 / 155 (`--best-tpc`) vs 0 / 155; median TTFT 1.6 s vs 134 s |
+| Ablation (vs stock) | pp_link alone 1.00× → +merging 1.37× / +int4 1.67× → both 1.91× |
+| Bubble rate, 250 Mbps, 24/12 split, A / B | 40.8% / 38.6% vs 89.2% / 80.6% (stock, 20/16) |
+| Accuracy (WikiText-2, MMLU, ARC-C, GSM8K) | bf16 / int8 / int4 indistinguishable from stock (int4 MMLU +0.03 pt, p = 0.87); int4 answer agreement 94–97% |
+| Weak spot | At 1 Gbps small-batch decode is slower than stock (M=4: 0.77×, M=32: 0.94×) |
+
+**Secondary topologies** (same patch, same `--best` configuration)
 
 | Setup | Result |
 |---|---|
-| Qwen3-30B-A3B, TP2×PP2, 40 paired tests, 100 Mbps – 1 Gbps | **1.91×** geometric-mean speedup vs stock vLLM (1.54× vs stock with Model Runner V2 forced) |
-| Long-prompt prefill, 100 Mbps, 48 × 8K prompts | 52.1 s vs 327.8 s (**6.29×**) |
-| Overload at 250 Mbps (300 s of sustained arrivals) | 153/155 requests meet all latency targets vs 0/155; median TTFT 1.0 s vs 49.2 s |
+| Qwen3-30B-A3B, TP2×PP2, 40 paired tests | 1.91× vs stock (1.54× vs stock with Model Runner V2 forced) |
 | Qwen3-32B (dense), TP2×PP2 | 1.25× (1.67× at 100 Mbps) |
-| Qwen3-30B-A3B, PP4 (4090, 4090 \| 3090, 3090) | 2.53× vs stock PP4 (1.90× vs stock V2) |
-| Qwen3-8B, PP2 (1×4090 + 1×3090) | 1.97×; bubble rate 41%/39% vs 89%/81% |
+| Qwen3-30B-A3B, PP4 | 2.53× vs stock PP4 (1.90× vs stock V2) |
 
-The advantage grows as the network gets slower. Boundary int4 quantization costs some accuracy; see
-[EVALUATION §8](docs/EVALUATION.md) for measured numbers and [§10](docs/EVALUATION.md) for limitations.
+The advantage grows as the network gets slower. Each configuration was run once, in different time windows. The A3B / 32B / PP4 int4 numbers were measured
+before the encoder was changed to round-to-nearest and were **not** re-measured. See [EVALUATION](docs/EVALUATION.md) (§8 limitations, §3.7 accuracy).
 All numbers are from one cluster and one snapshot of the code; they do not transfer to other hardware without re-measuring.
 
 ## Quick start
@@ -74,7 +84,7 @@ patch/                 patch against vLLM v0.23.0 + per-file notes and env-var r
 kit/                   cluster launcher, benchmark/replay, ablation, bubble-rate and accuracy tools
 data/                  raw replay JSON and summary CSVs behind every number and figure
 figs/                  figures used in the report
-make_figs.py           regenerates figs/ and data/*.csv from data/
+make_figs.py           regenerates figs/ and data/*.csv from data/ (make_arch.py, make_pp2_models.py: fig01, fig16/17)
 resources/images/      logo
 ```
 
