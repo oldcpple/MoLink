@@ -15,10 +15,10 @@ index 46418c03924e67bfa3c9c3e295ddd5e85fd53c98..c3e2a95462bd4b1639a1e2152a2a1882
 +/runtime/
 diff --git a/docs/design/pp_reconfiguration.md b/docs/design/pp_reconfiguration.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd9f66652bb77f48022160e6330425c5c63e9ebb
+index 0000000000000000000000000000000000000000..49aaff76c096c7fb18f81d1a12c4a6252dd30783
 --- /dev/null
 +++ b/docs/design/pp_reconfiguration.md
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,129 @@
 +# MoLink Runtime
 +
 +基于 **vLLM 0.29.0+molink.cu129** 的动态 Pipeline Parallel 推理运行时。
@@ -55,8 +55,9 @@ index 0000000000000000000000000000000000000000..bd9f66652bb77f48022160e6330425c5
 +  --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 +```
 +
-+默认监听 `127.0.0.1:8000`，启动脚本固定所需运行模式，其余参数透传给 `vllm serve`。
-+未配置自动调度器时，按初始切分持续静态推理，也可手动迁移。
++默认监听 `127.0.0.1:8000`，启动脚本将其余参数透传给 `vllm serve`。
++在线迁移使用 V2、eager、Triton Attention 和 Batch Invariant，启动后可以手动迁移。
++关闭动态 PP 扩展时，启动脚本使用原生的 Attention 和编译配置。
 +服务启用开发控制接口；仅向受信任的管理网络开放。
 +64 MiB `/dev/shm` 容器可设置 `NCCL_BUFFSIZE=1048576`、
 +`NCCL_SHM_DISABLE=0`、`VLLM_MQ_MAX_CHUNK_BYTES_MB=1`。
@@ -78,9 +79,13 @@ index 0000000000000000000000000000000000000000..bd9f66652bb77f48022160e6330425c5
 +| `VLLM_PP_LAYER_PARTITION=16,16` | 初始分层；缺省由 vLLM 分配 |
 +| `VLLM_PP_RECONFIGURE_STACK_SIZE=2` | KV Layer Stacking 粒度 |
 +| `VLLM_PP_RECONFIGURE_LOG_DIR` | 迁移事务日志，默认 `runtime/migrations` |
-+| `HETVLLM_RESOURCE_MONITOR_LOG` | 节点监控日志，默认 `runtime/resources` |
-+| `VLLM_PP_ADAPTIVE_PROFILE` | 自动调度所需的本机、本模型 Profiling 文件 |
-+| `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05}` |
++| `HETVLLM_RESOURCE_MONITOR=0` | 关闭资源监控和计时采样 |
++| `HETVLLM_RESOURCE_MONITOR_INTERVAL=2` | worker 资源采样间隔（秒） |
++| `HETVLLM_RESOURCE_MONITOR_LOG` | 可选节点监控日志目录 |
++| `VLLM_PP_ADAPTIVE_PROFILE` | 预测调度使用的离线 Profiling 文件 |
++| `VLLM_PP_ADAPTIVE_MODE` | 调度模式，提供 profile 时默认为 `full` |
++| `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}` |
++| `VLLM_PP_ADAPTIVE_WINDOW=15` | Scheduler 负载观测窗口（秒） |
 +| `VLLM_PP_ADAPTIVE_INTERVAL=5` | 自动决策间隔（秒） |
 +| `VLLM_PP_ADAPTIVE_LOG_DIR` | 调度日志，默认 `runtime/adaptive` |
 +
@@ -102,11 +107,30 @@ index 0000000000000000000000000000000000000000..bd9f66652bb77f48022160e6330425c5
 +  --model /path/to/llama --stack 2 --out runtime/profile
 +```
 +
-+校准会遍历合法切分、发送短请求并测量迁移，结束后恢复初始切分。
-+匹配的校准文件默认复用，`--force` 重采。完成后停止校准服务，使用同一启动命令，
-+增加 `VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"`。
-+模型配置、dtype、stack 与 GPU UUID 必须匹配；缺少可信样本或收益不足时保持当前切分。
-+迁移异常后自动调度锁止，需要检查事务日志并重启。
++校准选择初始切分与最多三个代表性切分，采集纯 Prefill、纯 Decode、混合批次和双向
++迁移时间，随后恢复初始切分。匹配的文件默认复用，`--force` 重采。
++完成后停止校准服务，以相同配置重启并设置
++`VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"`。
++模型配置、dtype、stack、Batch Invariant 和 GPU 顺序须匹配。在线 EWMA 在进程内
++校准阶段耗时、流水线重叠和迁移开销。候选吞吐、预计迁移期间输出、Gate 损失、净收益、
++回本时间和拒绝原因记录在 `decision.log` 中。
++
++| `VLLM_PP_ADAPTIVE_MODE` | 决策依据 |
++| --- | --- |
++| `static` | 保持初始切分。可读取滑窗统计并手动迁移 |
++| `compute-only` | 按阶段算力瓶颈选切分，保留当前权重和活跃 KV 的物理约束 |
++| `compute-kv` | 加入窗口 KV 峰值与增长预测 |
++| `cost-aware` | 加入流水线重叠、通信、迁移时间、暂停及后台干扰，以净输出 token 决策 |
++| `full` | 在 Cost-aware 上加入 Admission Gate 的回收等待和排队损失 |
++| `oracle-replay` | 按 `VLLM_PP_ADAPTIVE_REPLAY` 指定的 JSON 计划迁移 |
++
++Replay 文件示例为 `[{"at_seconds":20,"boundary":18},{"at_seconds":60,"boundary":16}]`。
++时间从调度器启动计算，按决策间隔检查并按计划顺序执行。允许关闭资源监控或省略 profile。
++
++可在 `VLLM_PP_ADAPTIVE_CONFIG` 分别设置 `auto_schedule:false`、`migration_enabled:false`、
++`admission_control:false` 或 `ewma:false`。其中 `migration_enabled:false` 保留候选预测和日志，
++也适用于 Replay。设置 `VLLM_PP_RECONFIGURE_ENABLED=0` 关闭动态 PP 扩展，启动脚本交由 vLLM
++选择编译、CUDA Graph 与 Attention 后端。
 +
 +管理接口：`GET /molink/monitor`、`/resource_status`、`/adaptive/status`、
 +`/migration_capacity?boundary=18`、`/admission`；
@@ -336,30 +360,47 @@ index 0000000000000000000000000000000000000000..1527096096d29a494587c82341ae920a
 +z3-solver==4.15.4.0
 diff --git a/scripts/serve.sh b/scripts/serve.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..2fb04113a72c26026979cc998c58a599b179b754
+index 0000000000000000000000000000000000000000..61eb1aadd64ce88c8feb189bf0842b5b75b8f209
 --- /dev/null
 +++ b/scripts/serve.sh
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,37 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 +cd "$ROOT"
++export PATH="$ROOT/.venv/bin:$PATH"
 +MODEL="${1:?Usage: bash scripts/serve.sh MODEL [vllm serve options]}"
 +shift
-+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=1
-+export VLLM_USE_FLASHINFER_SAMPLER=0
-+export VLLM_SERVER_DEV_MODE=1 VLLM_PP_RECONFIGURE_ENABLED=1
-+export VLLM_PP_RECONFIGURE_ONLINE=1 VLLM_PP_RECONFIGURE_KV_TRANSPORT=pp
++
++export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
++export VLLM_PP_RECONFIGURE_ENABLED="${VLLM_PP_RECONFIGURE_ENABLED:-1}"
++export VLLM_SERVER_DEV_MODE="${VLLM_SERVER_DEV_MODE:-$VLLM_PP_RECONFIGURE_ENABLED}"
++export VLLM_PP_RECONFIGURE_ONLINE="${VLLM_PP_RECONFIGURE_ONLINE:-$VLLM_PP_RECONFIGURE_ENABLED}"
++if [[ "$VLLM_PP_RECONFIGURE_ENABLED" == 0 ]]; then
++  export VLLM_PP_RECONFIGURE_ONLINE=0
++fi
++export VLLM_PP_RECONFIGURE_KV_TRANSPORT="${VLLM_PP_RECONFIGURE_KV_TRANSPORT:-pp}"
 +export VLLM_PP_RECONFIGURE_STACK_SIZE="${VLLM_PP_RECONFIGURE_STACK_SIZE:-2}"
-+export HETVLLM_PP_LINK=0 HETVLLM_RESOURCE_MONITOR=1
++export VLLM_BATCH_INVARIANT="${VLLM_BATCH_INVARIANT:-$VLLM_PP_RECONFIGURE_ONLINE}"
++export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
++export HETVLLM_PP_LINK="${HETVLLM_PP_LINK:-0}"
++export HETVLLM_RESOURCE_MONITOR="${HETVLLM_RESOURCE_MONITOR:-$VLLM_PP_RECONFIGURE_ENABLED}"
++export HETVLLM_RESOURCE_MONITOR_INTERVAL="${HETVLLM_RESOURCE_MONITOR_INTERVAL:-2}"
 +export VLLM_PP_RECONFIGURE_LOG_DIR="${VLLM_PP_RECONFIGURE_LOG_DIR:-runtime/migrations}"
-+export HETVLLM_RESOURCE_MONITOR_LOG="${HETVLLM_RESOURCE_MONITOR_LOG:-runtime/resources}"
++
++runtime_args=()
++if [[ "$VLLM_PP_RECONFIGURE_ENABLED" == 1 ]]; then
++  runtime_args+=(--enforce-eager)
++fi
++if [[ "$VLLM_PP_RECONFIGURE_ONLINE" == 1 ]]; then
++  runtime_args+=(--attention-backend TRITON_ATTN)
++fi
++
 +exec .venv/bin/vllm serve "$MODEL" \
-+  --host 127.0.0.1 --port 8000 \
++  --host 127.0.0.1 --port "${MOLINK_PORT:-8000}" \
 +  --tensor-parallel-size 1 --pipeline-parallel-size 2 \
 +  --distributed-executor-backend mp --dtype bfloat16 \
-+  --enforce-eager --attention-backend TRITON_ATTN \
-+  --generation-config vllm "$@"
++  --generation-config vllm "${runtime_args[@]}" "$@"
 diff --git a/tests/test_envs.py b/tests/test_envs.py
 index 1ef40cde0cc096264559a992ebcbed28278a89b0..7685a7d66452c76ae6fc76fabd95d7df8ac301e3 100644
 --- a/tests/test_envs.py
@@ -1838,15 +1879,17 @@ index 0000000000000000000000000000000000000000..8ecd90765d6cb18996efacc0ed115618
 +"""Online PP placement, independent of the PipeLive migration implementation."""
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/model.py b/vllm/distributed/pp_reconfigure/adaptive/model.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c7bfa8954
+index 0000000000000000000000000000000000000000..c5fb11fecdb38ad77305589beaac5d77314671e7
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/model.py
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,430 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import json
 +import math
++from collections import defaultdict
 +from dataclasses import asdict, dataclass, field
++from functools import cached_property
 +from pathlib import Path
 +
 +
@@ -1882,11 +1925,24 @@ index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c
 +        if old and timestamp <= old.updated:
 +            self.rejected += 1
 +            return False
-+        baseline = None
-+        if key.startswith("compute/") and self.compute_baseline:
-+            baseline = self._compute_curve(key, self.compute_baseline)
-+        if baseline:
-+            self.update(self._scale_key(key), observed / baseline, timestamp)
++        if key.startswith("compute/"):
++            if self.compute_baseline:
++                stage, layers, phase, batch, context, tokens, *mix = key.split("/")[1:]
++                shape = tuple(map(int, (batch, context, tokens)))
++                fraction = int(mix[0]) / 16 if mix else 0
++                baseline = self._compute_curve(
++                    self._offline_curves,
++                    int(stage),
++                    int(layers),
++                    phase,
++                    *shape,
++                    fraction,
++                )
++                if baseline:
++                    self.update(
++                        f"compute_scale/{stage}/{phase}", observed / baseline, timestamp
++                    )
++            self.__dict__.pop("_online_curves", None)
 +        if old:
 +            error = abs(old.value - observed) / max(observed, 1e-9)
 +            old.relative_error = (
@@ -1904,55 +1960,180 @@ index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c
 +        return estimate.value if estimate else None
 +
 +    @staticmethod
-+    def compute_key(stage, layers, phase, batch, context, tokens):
-+        return (
++    def compute_key(stage, layers, phase, batch, context, tokens, prefill=0):
++        key = (
 +            f"compute/{stage}/{layers}/{phase}/"
 +            f"{bucket(batch)}/{bucket(context)}/{bucket(tokens)}"
 +        )
-+
-+    @staticmethod
-+    def _scale_key(key):
-+        parts = key.split("/")
-+        return "/".join(["compute_scale", parts[1], *parts[3:]])
++        if phase == "mixed":
++            key += f"/{max(1, round(16 * prefill / tokens))}"
++        return key
 +
 +    def freeze_compute_baseline(self):
 +        self.compute_baseline = {
 +            k: e.value for k, e in self.estimates.items() if k.startswith("compute/")
 +        }
-+        for key in self.compute_baseline:
-+            self.estimates[self._scale_key(key)] = Estimate(1.0, 0)
++        self.__dict__.pop("_offline_curves", None)
 +
 +    @staticmethod
-+    def _compute_curve(key, values):
-+        parts = key.split("/")
-+        points = [
-+            (int(k.split("/")[2]), value)
-+            for k, value in values.items()
-+            if k.startswith(f"compute/{parts[1]}/") and k.split("/")[3:] == parts[3:]
-+        ]
-+        if not points:
-+            return None
-+        layers = int(parts[2])
-+        if len(points) == 1:
-+            return points[0][1] * layers / points[0][0]
-+        xmean = sum(x for x, _ in points) / len(points)
-+        ymean = sum(y for _, y in points) / len(points)
-+        variance = sum((x - xmean) ** 2 for x, _ in points)
-+        slope = max(0, sum((x - xmean) * (y - ymean) for x, y in points) / variance)
-+        intercept = ymean - slope * xmean
-+        if intercept < 0:
-+            intercept = 0
-+            slope = sum(x * y for x, y in points) / sum(x * x for x, _ in points)
-+        return intercept + slope * layers
++    def _group_curves(values):
++        curves = defaultdict(lambda: defaultdict(list))
++        for key, value in values.items():
++            stage, layers, phase, batch, context, tokens, *mix = key.split("/")[1:]
++            shape = (
++                *map(math.log2, map(int, (batch, context, tokens))),
++                int(mix[0]) / 4 if mix else 0,
++            )
++            curves[int(stage), phase][shape].append((int(layers), value))
++        return {
++            key: {shape: sorted(points) for shape, points in shapes.items()}
++            for key, shapes in curves.items()
++        }
 +
-+    def compute(self, stage, layers, phase, batch, context, tokens):
-+        key = self.compute_key(stage, layers, phase, batch, context, tokens)
-+        baseline = self._compute_curve(key, self.compute_baseline)
-+        if baseline is not None:
-+            return baseline * (self.predict(self._scale_key(key)) or 1.0)
-+        return self._compute_curve(
-+            key,
-+            {k: e.value for k, e in self.estimates.items() if k.startswith("compute/")},
++    @cached_property
++    def _offline_curves(self):
++        return self._group_curves(self.compute_baseline)
++
++    @cached_property
++    def _online_curves(self):
++        return self._group_curves(
++            {k: e.value for k, e in self.estimates.items() if k.startswith("compute/")}
++        )
++
++    @staticmethod
++    def _layer_time(points, layers):
++        if len(points) == 1:
++            anchor, measured = points[0]
++            return measured * layers / anchor
++        for left, right in zip(points, points[1:]):
++            if layers <= right[0]:
++                break
++        slope = max(0, (right[1] - left[1]) / (right[0] - left[0]))
++        return max(left[1] * 0.1, left[1] + (layers - left[0]) * slope)
++
++    def _compute_curve(
++        self, curves, stage, layers, phase, batch, context, tokens, fraction
++    ):
++        shapes = curves.get((stage, phase))
++        if not shapes:
++            return None
++        shape = (
++            math.log2(max(1, batch)),
++            math.log2(max(1, context)),
++            math.log2(max(1, tokens)),
++            4 * fraction,
++        )
++        nearest = sorted((math.dist(shape, point), point) for point in shapes)[:4]
++        distance, point = nearest[0]
++        if distance < 1e-9:
++            return self._layer_time(shapes[point], layers)
++        return sum(
++            self._layer_time(shapes[point], layers) / distance**2
++            for distance, point in nearest
++        ) / sum(1 / distance**2 for distance, _ in nearest)
++
++    def compute(self, node, layers, load, peer):
++        phase = load.phase
++        fraction = load.prefill / load.tokens
++        shape = (
++            load.batch,
++            load.context,
++            load.tokens,
++            fraction if phase == "mixed" else 0,
++        )
++        for stage in (node.stage, peer.stage):
++            measured = self._compute_curve(
++                self._offline_curves, stage, layers, phase, *shape
++            )
++            if measured is not None:
++                measured *= self.predict(f"compute_scale/{stage}/{phase}") or 1.0
++            else:
++                measured = self._compute_curve(
++                    self._online_curves, stage, layers, phase, *shape
++                )
++            if measured is not None:
++                if stage == node.stage:
++                    return measured
++                return (
++                    measured * peer.capacity_factor(phase) / node.capacity_factor(phase)
++                )
++        if phase == "mixed":
++            components = [
++                self.compute(
++                    node,
++                    layers,
++                    PhaseLoad(
++                        phase=kind,
++                        steps=1,
++                        batch=load.batch,
++                        context=load.context,
++                        prefill=load.prefill if kind == "prefill" else 0,
++                        decode=load.decode if kind == "decode" else 0,
++                    ),
++                    peer,
++                )
++                for kind in ("prefill", "decode")
++            ]
++            if all(value is not None for value in components):
++                return sum(components)
++        return None
++
++    def stage_times(self, state, boundary, load):
++        left, right = state.nodes
++        return (
++            self.compute(left, boundary, load, right),
++            self.compute(right, state.total_layers - boundary, load, left),
++        )
++
++    def calibrate_pipeline(self, state, loads):
++        for load in loads:
++            stages = self.stage_times(state, state.boundary, load)
++            if not all(stages):
++                continue
++            link = state.communication_ms(load)
++            serial = sum(stages) + link
++            prefix = f"pipeline/{load.phase}/"
++            if load.serial_ms > 0:
++                self.update(
++                    prefix + "overhead_ms",
++                    max(0, load.serial_ms - serial),
++                    state.timestamp,
++                )
++            if load.pipeline_ms > 0:
++                overhead = self.predict(prefix + "overhead_ms") or 0
++                removable = serial - max(*stages, link)
++                overlap = (serial + overhead - load.pipeline_ms) / removable
++                self.update(
++                    prefix + "overlap", min(1, max(0, overlap)), state.timestamp
++                )
++
++    def throughput(self, state, boundary):
++        total_ms = compute_ms = 0.0
++        for load in state.load:
++            stages = self.stage_times(state, boundary, load)
++            if not all(stages):
++                return None
++            link = state.communication_ms(load)
++            prefix = f"pipeline/{load.phase}/"
++            overhead = self.predict(prefix + "overhead_ms") or 0
++            overlap = self.predict(prefix + "overlap")
++            if overlap is None:
++                overlap = 0.5
++            # Fill/drain pays each stage plus the link. In steady state the
++            # observed fraction of hideable work overlaps across microbatches.
++            serial = sum(stages) + link
++            hideable = serial - max(*stages, link)
++            step = serial + overhead - load.pipeline_fraction * overlap * hideable
++            total_ms += load.steps * step
++            compute_ms += load.steps * max(stages)
++        if not total_ms:
++            return None
++        outputs = sum(load.outputs for load in state.load)
++        steps = sum(load.steps for load in state.load)
++        return (
++            outputs * 1000 / total_ms,
++            outputs * 1000 / compute_ms,
++            total_ms / steps / 1000,
 +        )
 +
 +    def migration(self, key, metric):
@@ -1961,24 +2142,26 @@ index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c
 +            return exact
 +        _, direction, layers, size = key.split("/")
 +        candidates = []
++        size, layers = int(size), int(layers)
++        bandwidth = (
++            self.predict("migration_bandwidth/bytes_per_second")
++            or self.predict("network/bytes_per_second")
++            or (12 << 30)
++        )
 +        for name, estimate in self.estimates.items():
 +            parts = name.split("/")
-+            if (
-+                len(parts) == 5
-+                and parts[:2] == ["migration", direction]
-+                and parts[4] == metric
-+            ):
-+                distance = abs(math.log2(int(parts[3]) / int(size))) + abs(
-+                    int(parts[2]) - int(layers)
-+                )
-+                value = estimate.value
-+                if metric != "interference":
-+                    value *= int(layers) / int(parts[2])
-+                    if metric == "total":
-+                        bandwidth = self.predict("network/bytes_per_second")
-+                        if bandwidth:
-+                            value += max(0, int(size) - int(parts[3])) / bandwidth
-+                candidates.append((distance, value))
++            if len(parts) != 5 or parts[0] != "migration" or parts[4] != metric:
++                continue
++            anchor_layers, anchor_size = int(parts[2]), int(parts[3])
++            distance = (
++                parts[1] != direction,
++                abs(math.log2(size / anchor_size)) + abs(layers - anchor_layers),
++            )
++            value = estimate.value
++            if metric == "total":
++                fixed = max(0, value - anchor_size / bandwidth)
++                value = fixed * max(0.5, layers / anchor_layers) + size / bandwidth
++            candidates.append((distance, value))
 +        return min(candidates)[1] if candidates else None
 +
 +    def save(self, path):
@@ -2036,6 +2219,16 @@ index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c
 +    kv_payload_bytes_per_layer_block: float | None = None
 +
 +    kv_budget_bytes: int | None = None
++    sm_count: int = 0
++    sm_clock_mhz: float = 0
++    sm_max_clock_mhz: float = 0
++    memory_bandwidth: float = 0
++    memory_utilization: float = 0
++
++    def capacity_factor(self, phase):
++        if phase == "decode" and self.memory_bandwidth:
++            return self.memory_bandwidth
++        return max(1, self.sm_count * (self.sm_max_clock_mhz or self.sm_clock_mhz))
 +
 +    @property
 +    def transfer_bytes_per_block(self):
@@ -2067,29 +2260,65 @@ index 0000000000000000000000000000000000000000..87ddda24c4adf306fb8f40c29232610c
 +
 +
 +@dataclass
++class PhaseLoad:
++    phase: str
++    steps: int
++    batch: float
++    context: float
++    prefill: float
++    decode: float
++    outputs: int = 0
++    serial_ms: float = 0
++    pipeline_ms: float = 0
++    pipeline_fraction: float = 0
++
++    @property
++    def tokens(self):
++        return self.prefill + self.decode
++
++
++@dataclass
 +class RuntimeState:
 +    timestamp: float
 +    version: int
 +    boundary: int
 +    total_layers: int
 +    nodes: list[NodeState]
-+    batch: int
-+    context: int
-+    tokens: int
-+    phase: str
-+    growth_blocks_per_second: float = 0
-+    preemptions: int = 0
-+    waiting: int = 0
-+    paused: bool = False
-+    activation_bytes: int = 0
++    load: list[PhaseLoad]
++    window_seconds: float
++    prefill_tokens: int
++    decode_tokens: int
++    output_tokens: int
++    completed_output_tokens: int | None
++    batch: float
++    context: float
++    peak_used_blocks: int
++    mean_used_blocks: float
++    growth_blocks_per_second: float
++    preemptions: int
++    waiting: int
++    mean_waiting: float
++    running: int
++    paused: bool
++    activation_bytes_per_token: int
++    block_size: int
++    network_bandwidth: float
++    network_latency: float
++    migration_bandwidth: float
 +    capabilities: list = field(default_factory=list)
-+    running: int | None = None
++
++    def communication_ms(self, load):
++        # Llama forwards hidden states and the residual in separate sends.
++        return 1000 * (
++            2 * self.network_latency
++            + load.tokens * self.activation_bytes_per_token / self.network_bandwidth
++        )
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/optimizer.py b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a9c9e3508
+index 0000000000000000000000000000000000000000..aa6dab85c85010042edf63410a7ed3b6ca0e5a7e
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,344 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import math
@@ -2098,21 +2327,36 @@ index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a
 +from .model import bucket
 +from .security import PlacementPlan, SecurityCostModel, SecurityPolicy
 +
++MODES = ("static", "compute-only", "compute-kv", "cost-aware", "full", "oracle-replay")
++
++
++def partition_boundaries(total_layers, stack_size):
++    if stack_size < 1 or total_layers % stack_size:
++        raise ValueError("layer count must align to the stack size")
++    return range(stack_size, total_layers, stack_size)
++
 +
 +@dataclass
 +class OptimizerConfig:
-+    stack_size: int = 4
++    stack_size: int = 2
++    mode: str = "full"
 +    horizon: float = 60
 +    cooldown: float = 30
 +    min_gain: float = 0.05
++    confirm_windows: int = 2
 +    stale_seconds: float = 10
 +    memory_reserve: int = 128 << 20
 +    security_mode: str = "off"
++    auto_schedule: bool = True
++    migration_enabled: bool = True
++    ewma: bool = True
 +    admission_control: bool = True
 +    admission_timeout: float = 10
 +    admission_poll_interval: float = 0.25
 +
 +    def __post_init__(self):
++        if self.mode not in MODES or self.confirm_windows < 1:
++            raise ValueError("invalid scheduling mode or confirmation count")
 +        if not all(
 +            math.isfinite(x) and 0 < x <= 600
 +            for x in (self.admission_timeout, self.admission_poll_interval)
@@ -2133,7 +2377,7 @@ index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a
 +
 +
 +class PartitionOptimizer:
-+    """Compare lost service seconds over a shared horizon, including migration."""
++    """Maximize the expected number of generated tokens over the horizon."""
 +
 +    def __init__(self, config=None):
 +        self.config = config or OptimizerConfig()
@@ -2147,7 +2391,7 @@ index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a
 +        direction = "1to0" if target > old else "0to1"
 +        return f"migration/{direction}/{abs(target - old)}/{bucket(kv_bytes)}"
 +
-+    def evaluate(self, state, model, boundary, now, *, reclaim=False):
++    def evaluate(self, state, model, boundary, now, *, gate_wait=0):
 +        cfg = self.config
 +        plan = PlacementPlan(
 +            boundary,
@@ -2156,162 +2400,131 @@ index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a
 +        )
 +        self.security.validate(plan, state.capabilities, now)
 +        security_seconds = self.security_cost.cost_seconds(plan, state)
-+        layers = (boundary, state.total_layers - boundary)
-+        stages = [
-+            model.compute(
-+                n.stage,
-+                layers[n.stage],
-+                state.phase,
-+                state.batch,
-+                state.context,
-+                state.tokens,
-+            )
-+            for n in state.nodes
-+        ]
-+        if any(x is None or x <= 0 for x in stages):
-+            return {
-+                "boundary": boundary,
-+                "valid": False,
-+                "reason": "missing_compute_bucket",
-+            }
-+        bandwidth = model.predict("network/bytes_per_second")
-+        latency = model.predict("network/latency_seconds")
-+        if not bandwidth or latency is None:
-+            return {
-+                "boundary": boundary,
-+                "valid": False,
-+                "reason": "missing_network_profile",
-+            }
-+        capacities, peaks = [], []
-+        moving_bytes = 0
-+        for node in state.nodes:
-+            target = layers[node.stage]
-+            incoming = max(0, target - node.layers)
-+            final_non_kv = (
-+                node.non_kv_bytes + (target - node.layers) * node.weight_bytes_per_layer
-+            )
-+            per_block = target * node.kv_bytes_per_layer_block
-+            capacity = max(
-+                0,
-+                int(
-+                    (node.memory_budget - final_non_kv - cfg.memory_reserve) / per_block
-+                ),
-+            )
++        moving = boundary != state.boundary
++        layer_counts = (boundary, state.total_layers - boundary)
++        capacities, intermediate_caps, peak_components = [], [], []
++        used = max(n.used_blocks for n in state.nodes)
++        required = used + 1
++        weight_bytes = 0
++        weight_feasible = True
++        for node, layers in zip(state.nodes, layer_counts):
++            delta = layers - node.layers
++            incoming = max(0, delta) * node.weight_bytes_per_layer
++            weight_bytes += incoming
++            non_kv = node.non_kv_bytes + delta * node.weight_bytes_per_layer
++            limit = node.memory_budget - cfg.memory_reserve
++            weight_feasible &= node.non_kv_bytes + incoming <= limit
++            final_block = layers * node.kv_bytes_per_layer_block
++            union_block = max(layers, node.layers) * node.kv_bytes_per_layer_block
++            capacity = max(0, math.floor((limit - non_kv) / final_block))
 +            if node.kv_budget_bytes is not None:
-+                capacity = min(capacity, int(node.kv_budget_bytes / per_block))
++                capacity = min(capacity, node.kv_budget_bytes // final_block)
 +            if node.block_cap is not None:
 +                capacity = min(capacity, node.block_cap)
-+            if boundary == state.boundary:
-+                capacity = min(capacity, node.num_blocks)
-+            capacities.append(capacity)
-+            # Address-based KV pools coexist only for the union of owned layers.
-+            peak = (
-+                node.non_kv_bytes
-+                + incoming * node.weight_bytes_per_layer
-+                + max(target, node.layers)
-+                * node.kv_bytes_per_layer_block
-+                * node.num_blocks
-+                + cfg.memory_reserve
++            if not moving:
++                capacity = node.num_blocks
++            capacities.append(int(capacity))
++            intermediate_caps.append(
++                max(0, math.floor((limit - node.non_kv_bytes - incoming) / union_block))
 +            )
-+            peaks.append(peak)
-+            if incoming:
-+                moving_bytes = (
-+                    incoming * node.transfer_bytes_per_block * node.used_blocks
-+                )
-+            if reclaim and boundary != state.boundary:
-+                # Only test whether an empty pool could fit; the executor still
-+                # requires measured physical capacity before any migration.
-+                peak = (
-+                    node.non_kv_bytes
-+                    + incoming * node.weight_bytes_per_layer
-+                    + max(target, node.layers) * node.kv_bytes_per_layer_block * 2
-+                    + cfg.memory_reserve
-+                )
-+            if boundary != state.boundary and peak > node.memory_budget:
-+                return {
-+                    "boundary": boundary,
-+                    "valid": False,
-+                    "reason": "intermediate_memory",
-+                    "peak_bytes": peaks,
-+                }
++            peak_components.append((node.non_kv_bytes + incoming, union_block))
 +        capacity = min(capacities)
-+        used = max(n.used_blocks for n in state.nodes)
-+        projected = (
-+            used
-+            + max(0, state.growth_blocks_per_second) * cfg.horizon
-+            + state.waiting
-+            * math.ceil(state.context / model.conditions.get("block_size", 16))
++        intermediate = min(intermediate_caps)
++        current_capacity = min(node.num_blocks for node in state.nodes)
++        migration_blocks = max(2, min(current_capacity, capacity, intermediate))
++        peaks = [
++            fixed
++            + per_block * (migration_blocks if moving else node.num_blocks)
++            + (cfg.memory_reserve if moving else 0)
++            for node, (fixed, per_block) in zip(state.nodes, peak_components)
++        ]
++        projected = max(
++            required,
++            state.peak_used_blocks + 1,
++            math.ceil(
++                state.mean_used_blocks
++                + 1
++                + state.growth_blocks_per_second
++                * min(cfg.horizon, state.window_seconds)
++            ),
 +        )
-+        # Risk is a proxy for lost service, separate from measured preemptions.
-+        risk = min(1.0, max(0, projected - capacity + 1) / max(1, projected))
-+        if boundary != state.boundary and capacity <= (1 if reclaim else used):
-+            return {
-+                "boundary": boundary,
-+                "valid": False,
-+                "reason": "target_kv_capacity",
-+            }
-+        concurrent = (state.running if state.running is not None else state.batch) > 1
-+        compute_ms = (
-+            max(stages) if state.phase == "decode" and concurrent else sum(stages)
-+        )
-+        step_seconds = compute_ms / 1000 + latency + state.activation_bytes / bandwidth
-+        total = pause = interference = 0.0
-+        if boundary != state.boundary:
-+            key = self.migration_key(state.boundary, boundary, moving_bytes)
-+            values = [
-+                model.migration(key, metric)
-+                for metric in ("total", "pause", "interference")
-+            ]
-+            if any(v is None for v in values):
-+                return {
-+                    "boundary": boundary,
-+                    "valid": False,
-+                    "reason": "missing_migration_profile",
-+                    "key": key,
-+                }
-+            total, pause, interference = values
-+            total = max(total, pause)
-+        phase_predictions = {}
-+        for phase in ("prefill", "decode"):
-+            phase_times = [
-+                model.compute(
-+                    n.stage,
-+                    layers[n.stage],
-+                    phase,
-+                    state.batch,
-+                    state.context,
-+                    state.tokens if phase == "prefill" else state.batch,
-+                )
-+                for n in state.nodes
-+            ]
-+            phase_predictions[phase] = (
-+                (
-+                    max(phase_times)
-+                    if phase == "decode" and concurrent
-+                    else sum(phase_times)
-+                )
-+                / 1000
-+                if all(t is not None for t in phase_times)
-+                else None
-+            )
-+        return {
-+            "phase_predictions_seconds": phase_predictions,
++        fit_blocks = max(2, required)
++        if cfg.mode != "compute-only":
++            fit_blocks = max(fit_blocks, min(projected, current_capacity))
++        candidate = {
 +            "boundary": boundary,
 +            "valid": True,
-+            "step_seconds": step_seconds,
 +            "capacity_blocks": capacity,
++            "intermediate_capacity_blocks": intermediate,
++            "migration_capacity_blocks": migration_blocks if moving else None,
 +            "projected_blocks": projected,
-+            "risk": risk,
 +            "peak_bytes": peaks,
-+            "migration_total": total,
-+            "migration_pause": pause,
-+            "interference": interference,
++            "incoming_weight_bytes": weight_bytes,
 +            "security_seconds": security_seconds,
++            "migration_total": 0.0,
++            "migration_pause": 0.0,
++            "interference": 0.0,
++            "gate_seconds": 0.0,
++            "kv_transfer_bytes": 0,
 +        }
 +
-+    def decide(
-+        self, state, model, now, *, reclaim=False, gate_wait=0, queue_seconds=None
-+    ):
++        prediction = model.throughput(state, boundary)
++        if prediction is None:
++            return {**candidate, "valid": False, "reason": "missing_compute_bucket"}
++        throughput, compute_throughput, step_seconds = prediction
++        # KV pressure discounts expected productive steps at the current layout.
++        pressure = min(1, max(0, projected - capacity) / projected)
++        candidate.update(
++            throughput=throughput
++            if cfg.mode == "compute-only"
++            else throughput * (1 - pressure),
++            compute_throughput=compute_throughput
++            if cfg.mode == "compute-only"
++            else compute_throughput * (1 - pressure),
++            step_seconds=step_seconds,
++        )
++        if not moving:
++            return candidate
++
++        source = state.nodes[1 if boundary > state.boundary else 0]
++        moving_bytes = (
++            abs(boundary - state.boundary) * source.transfer_bytes_per_block * used
++        )
++        key = self.migration_key(state.boundary, boundary, moving_bytes)
++        pause = model.migration(key, "pause") or 0
++        total = model.migration(key, "total")
++        interference = model.migration(key, "interference")
++        if total is not None:
++            total = max(pause, total, moving_bytes / state.migration_bandwidth)
++        needs_gate = intermediate < max(2, required)
++        if (
++            needs_gate
++            and cfg.mode == "full"
++            and cfg.admission_control
++            and intermediate >= 2
++        ):
++            gate_wait = max(
++                gate_wait, model.migration(key, "gate") or cfg.admission_timeout
++            )
++        candidate.update(
++            migration_total=total,
++            migration_pause=pause,
++            interference=1.0 if interference is None else min(1, interference),
++            gate_seconds=gate_wait,
++            kv_transfer_bytes=moving_bytes,
++        )
++        if not weight_feasible:
++            candidate.update(valid=False, reason="weight_memory")
++        elif capacity < fit_blocks:
++            candidate.update(valid=False, reason="target_kv_capacity")
++        elif intermediate < 2 or (needs_gate and not gate_wait):
++            candidate.update(valid=False, reason="intermediate_memory")
++        elif total is None and cfg.mode in ("cost-aware", "full"):
++            candidate.update(valid=False, reason="missing_migration_profile")
++        return candidate
++
++    def decide(self, state, model, now, *, gate_wait=0, queue_seconds=None, only=None):
++        cfg = self.config
 +        result = {
 +            "state": asdict(state),
 +            "candidates": [],
@@ -2322,294 +2535,520 @@ index 0000000000000000000000000000000000000000..39f3094b06a8356256e760fe1c5a192a
 +        if (
 +            self.failed
 +            or state.paused
-+            or not 0 <= now - state.timestamp <= self.config.stale_seconds
++            or not 0 <= now - state.timestamp <= cfg.stale_seconds
 +        ):
 +            result["reason"] = "failure_latched" if self.failed else "paused_or_stale"
 +            return result
-+        if len(state.nodes) != 2 or {n.stage for n in state.nodes} != {0, 1}:
-+            result["reason"] = "missing_nodes"
-+            return result
-+        if not state.waiting and (
-+            state.running == 0
-+            or (state.running is None and all(n.used_blocks == 0 for n in state.nodes))
++        if (
++            not state.load
++            or not state.output_tokens
++            or (not state.running and not state.waiting and only is None)
 +        ):
 +            result["reason"] = "idle"
 +            return result
-+        if now - self.last_migration < self.config.cooldown:
-+            result["reason"] = "cooldown"
++        candidates = result["candidates"]
++        boundaries = partition_boundaries(state.total_layers, cfg.stack_size)
++        if state.boundary not in boundaries:
++            result["reason"] = "invalid_current_boundary"
 +            return result
-+        for boundary in range(
-+            self.config.stack_size, state.total_layers, self.config.stack_size
-+        ):
++        for boundary in boundaries if only is None else (state.boundary, only):
 +            try:
-+                candidate = self.evaluate(state, model, boundary, now, reclaim=reclaim)
++                candidate = self.evaluate(
++                    state,
++                    model,
++                    boundary,
++                    now,
++                    gate_wait=gate_wait if boundary != state.boundary else 0,
++                )
 +            except ValueError as exc:
 +                candidate = {"boundary": boundary, "valid": False, "reason": str(exc)}
-+            result["candidates"].append(candidate)
-+        current = next(
-+            (
-+                c
-+                for c in result["candidates"]
-+                if c["boundary"] == state.boundary and c["valid"]
-+            ),
-+            None,
-+        )
-+        if current is None:
++            candidates.append(candidate)
++        current = next(c for c in candidates if c["boundary"] == state.boundary)
++        if not current["valid"]:
 +            result["reason"] = "current_prediction_unavailable"
 +            return result
-+        for c in result["candidates"]:
-+            if c["valid"]:
-+                # The old placement serves until commit; gains start afterwards.
-+                transition = min(self.config.horizon, c["migration_total"])
-+                steady = self.config.horizon - transition
++
++        baseline = current["throughput"] * cfg.horizon
++        result["baseline_output_tokens"] = baseline
++        cost_aware = cfg.mode in ("cost-aware", "full")
++        for c in candidates:
++            if "throughput" not in c:
++                continue
++            current_rate = current["throughput"]
++            new_rate = c["throughput"]
++            gate = c["gate_seconds"]
++            total = c["migration_total"]
++            if total is None and c is not current:
++                c["net_output_tokens"] = None
++            else:
++                elapsed_gate = min(cfg.horizon, gate)
++                transition = min(cfg.horizon - elapsed_gate, total or 0)
 +                pause = min(transition, c["migration_pause"])
-+                c["cost_seconds"] = (
-+                    transition * (1 + current["risk"])
-+                    + steady * (c["step_seconds"] / current["step_seconds"] + c["risk"])
-+                    + pause
-+                    + max(0, transition - pause) * c["interference"]
-+                    + c["security_seconds"]
-+                    + (
-+                        gate_wait
-+                        + (
-+                            gate_wait * state.waiting
-+                            if queue_seconds is None
-+                            else queue_seconds
-+                        )
-+                        / max(1, state.running or state.batch)
-+                        if c["boundary"] != state.boundary
-+                        else 0
-+                    )
++                background = transition - pause
++                output_during = current_rate * (
++                    elapsed_gate + background * (1 - c["interference"])
 +                )
-+        errors = [
-+            e.relative_error
-+            for k, e in model.estimates.items()
-+            if k.startswith("compute/")
-+            and k.split("/")[3:]
-+            == model.compute_key(
-+                0, 1, state.phase, state.batch, state.context, state.tokens
-+            ).split("/")[3:]
-+        ]
-+        result["model_relative_error"] = max(errors, default=0)
-+        best = min(
-+            (c for c in result["candidates"] if c["valid"]),
-+            key=lambda c: c["cost_seconds"],
++                if gate:
++                    queued = (elapsed_gate + background) * max(
++                        state.waiting, state.mean_waiting
++                    )
++                    if queue_seconds is not None:
++                        queued = queue_seconds + background * state.waiting
++                    gate_loss = min(
++                        output_during,
++                        current_rate * queued / max(1, state.running + state.waiting),
++                    )
++                else:
++                    gate_loss = 0
++                remaining = max(
++                    0, cfg.horizon - elapsed_gate - transition - c["security_seconds"]
++                )
++                net = remaining * new_rate + output_during - gate_loss - baseline
++                lost = (
++                    (total or 0) * current_rate
++                    + elapsed_gate * current_rate
++                    - output_during
++                    + gate_loss
++                    + c["security_seconds"] * current_rate
++                )
++                uplift = new_rate - current_rate
++                c.update(
++                    output_during_migration=output_during,
++                    gate_loss_tokens=gate_loss,
++                    predicted_output_tokens=baseline + net,
++                    net_output_tokens=net,
++                    payback_seconds=(
++                        (total or 0)
++                        + gate
++                        + c["security_seconds"]
++                        + max(0, lost) / uplift
++                        if uplift > 0
++                        else None
++                    ),
++                )
++            if cost_aware:
++                score = c["net_output_tokens"]
++                if (
++                    c is not current
++                    and c["valid"]
++                    and (
++                        c["payback_seconds"] is None
++                        or c["payback_seconds"] > cfg.horizon
++                    )
++                ):
++                    c.update(valid=False, reason="payback_exceeds_horizon")
++            else:
++                score = cfg.horizon * (
++                    c["compute_throughput"] - current["compute_throughput"]
++                )
++            c["score_output_tokens"] = score
++            threshold = (
++                baseline if cost_aware else current["compute_throughput"] * cfg.horizon
++            )
++            if (
++                c is not current
++                and c["valid"]
++                and (score <= 0 or score < threshold * cfg.min_gain)
++            ):
++                c.update(valid=False, reason="insufficient_gain")
++
++        best = max(
++            (c for c in candidates if c["valid"]),
++            key=lambda c: c["score_output_tokens"],
 +        )
-+        gain = (current["cost_seconds"] - best["cost_seconds"]) / current[
-+            "cost_seconds"
-+        ]
-+        result["gain"] = gain
-+        if best["boundary"] != state.boundary and gain >= self.config.min_gain + min(
-+            0.5, result["model_relative_error"] * 0.1
-+        ):
-+            result.update(target=best["boundary"], reason="expected_service_gain")
++        if now - self.last_migration < cfg.cooldown:
++            result["reason"] = "cooldown"
++        elif best is not current:
++            result.update(target=best["boundary"], reason="expected_output_gain")
 +        else:
 +            result["reason"] = "insufficient_gain"
 +        return result
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/runtime.py b/vllm/distributed/pp_reconfigure/adaptive/runtime.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b8827b610d0d0339fa7db289dc1764e7739d91a
+index 0000000000000000000000000000000000000000..300ee10478b6115fcac2b8086894839d851982bb
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/runtime.py
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,612 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import asyncio
 +import math
 +import time
 +import uuid
++from collections import defaultdict, deque
++from contextlib import suppress
 +from dataclasses import asdict
 +
 +from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 +from vllm.distributed.pp_reconfigure.monitor import write_event
 +
-+from .model import NodeState, PerformanceModel, RuntimeState
++from .model import NodeState, PerformanceModel, PhaseLoad, RuntimeState
 +from .optimizer import PartitionOptimizer
++
++
++def workload_phase(prefill, decode):
++    if prefill:
++        return "mixed" if decode else "prefill"
++    return "decode"
++
++
++class SchedulerWindow:
++    """Accumulate completed steps once in one-second bins on EngineCore."""
++
++    def __init__(self, seconds):
++        if not math.isfinite(seconds) or seconds < 1:
++            raise ValueError("load window must be at least one second")
++        self.seconds = seconds
++        self.bins = deque()
++        self.last_completion = 0.0
++        self.total_outputs = 0
++
++    def _bin(self, now, sample_time):
++        second = int(now)
++        if not self.bins or self.bins[-1]["second"] != second:
++            self.bins.append({"second": second, "time": sample_time, "phases": {}})
++        while self.bins[0]["second"] < now - self.seconds:
++            self.bins.popleft()
++        return self.bins[-1]
++
++    def record(self, workload, batch, outputs, preemptions):
++        prefill, decode, context, dispatched, used = workload
++        self.total_outputs += outputs
++        now = time.monotonic()
++        row = self._bin(now, time.time())
++        phase = workload_phase(prefill, decode)
++        row["peak_blocks"] = max(used, row.get("peak_blocks", 0))
++        # Inter-completion time isolates the pipeline cadence from request gaps.
++        pipelined = dispatched < self.last_completion
++        latency = (now - dispatched) * 1000
++        cycle = (now - max(dispatched, self.last_completion)) * 1000
++        values = row["phases"].setdefault(phase, [0] * 11)
++        for index, value in enumerate(
++            (
++                1,
++                prefill,
++                decode,
++                batch,
++                context,
++                outputs,
++                0 if pipelined else latency,
++                cycle,
++                int(pipelined),
++                cycle if pipelined else 0,
++                preemptions,
++            )
++        ):
++            values[index] += value
++        self.last_completion = now
++
++    def resources(self, used, capacity, running, waiting):
++        row = self._bin(time.monotonic(), time.time())
++        row["resources"] = (used, capacity, running, waiting)
++
++    def snapshot(self):
++        return [
++            {
++                **row,
++                "phases": {phase: values[:] for phase, values in row["phases"].items()},
++            }
++            for row in self.bins
++        ]
 +
 +
 +class AdaptiveScheduler:
 +    """Head-side task. Worker sampling and all model/log I/O stay off inference."""
 +
-+    def __init__(self, controller, profile_path, log_dir, config=None, interval=5):
++    def __init__(
++        self,
++        controller,
++        profile_path,
++        log_dir,
++        config=None,
++        interval=5,
++        *,
++        model=None,
++        replay=(),
++        monitor=True,
++    ):
 +        if not math.isfinite(interval) or interval <= 0:
 +            raise ValueError("decision interval must be positive")
 +        self.controller = controller
-+        self.profile_path = profile_path
-+        self.model = PerformanceModel.load(profile_path)
++        self.model = model or (
++            PerformanceModel.load(profile_path) if profile_path else PerformanceModel()
++        )
 +        self.optimizer = PartitionOptimizer(config)
 +        if self.optimizer.config.security_mode != "off":
 +            raise ValueError("security mode requires a trusted execution provider")
 +        self.log_dir = log_dir
 +        self.interval = interval
-+        self.previous = None
 +        self.not_before = 0.0
++        self.version = None
++        self.last_calibration = -1
++        self.pending_target = None
++        self.confirmations = 0
++        self.monitor = monitor
++        self.replay = deque(replay)
++        self.started = time.monotonic()
 +        self.seen = {}
 +        self.latest = None
 +        self.task = None
 +        self.stopping = False
 +        self.admission_state = "NORMAL"
-+        self.admission_lock = asyncio.Lock()
++
++    @staticmethod
++    def phase_load(bins):
++        grouped = defaultdict(lambda: [0] * 11)
++        for row in bins:
++            for phase, values in row["phases"].items():
++                for i, value in enumerate(values):
++                    grouped[phase][i] += value
++        return [
++            PhaseLoad(
++                phase,
++                steps,
++                batch / steps,
++                context / batch,
++                prefill / steps,
++                decode / steps,
++                outputs,
++                serial / max(1, steps - pipelined),
++                overlap_ms / max(1, pipelined),
++                pipelined / steps,
++            )
++            for phase, (
++                steps,
++                prefill,
++                decode,
++                batch,
++                context,
++                outputs,
++                serial,
++                _,
++                pipelined,
++                overlap_ms,
++                _,
++            ) in sorted(grouped.items())
++        ]
 +
 +    def ingest(self, reports, version):
 +        now = time.time()
++        cfg = self.optimizer.config
 +        workers = sorted(
 +            (r["metrics"] for r in reports["workers"]), key=lambda w: w["stage"]
 +        )
 +        if len(workers) != 2 or any(
-+            "sample_error" in w
-+            or not 0 <= now - w["sample_time"] <= self.optimizer.config.stale_seconds
++            "sample_error" in w or not 0 <= now - w["sample_time"] <= cfg.stale_seconds
 +            for w in workers
 +        ):
-+            raise ValueError("missing or stale node samples")
-+        network_seconds = reports.get("publish_seconds")
-+        if network_seconds and 0 < network_seconds < 1:
-+            # End-to-end small-message NCCL latency includes host staging.
-+            self.model.update(
-+                "network/latency_seconds",
-+                network_seconds,
-+                min(w["sample_time"] for w in workers),
++            raise ValueError(
++                f"missing or stale node samples: {
++                    [w['sample_error'] for w in workers if 'sample_error' in w]
++                }"
 +            )
-+        expected_gpus = self.model.conditions.get("gpu_uuids")
-+        if expected_gpus and expected_gpus != [w["gpu_uuid"] for w in workers]:
++        timestamp = min(w["sample_time"] for w in workers)
++        if version != self.version:
++            if self.version is not None:
++                self.not_before = max(self.not_before, timestamp)
++                self.pending_target, self.confirmations = None, 0
++            self.version = version
++        if timestamp < self.not_before:
++            raise ValueError("waiting for post-migration node samples")
++        conditions = self.model.conditions
++        expected = conditions.get("gpu_uuids")
++        if expected and expected != [w["gpu_uuid"] for w in workers]:
 +            raise ValueError("profile GPU identities do not match this deployment")
-+        scope = self.model.conditions.get("compute_timing_scope")
-+        if any(w.get("compute_timing_scope") != scope for w in workers):
++        scope = conditions.get("compute_timing_scope")
++        if scope and any(w["compute_timing_scope"] != scope for w in workers):
 +            raise ValueError("profile compute timing scope does not match")
 +        nodes = []
-+        newest = None
++        used = reports["scheduler_kv_used_blocks"]
 +        for w in workers:
 +            stage = w["stage"]
 +            layers = w["layer_range"][1] - w["layer_range"][0]
-+            kv_per_block = w["kv_capacity_bytes"] / layers / w["num_blocks"]
-+            self.model.update(
-+                f"kv/{stage}/{layers}/bytes_per_block", kv_per_block, w["sample_time"]
-+            )
++            if layers <= 0 or w["num_blocks"] < 2:
++                raise ValueError("invalid worker cache layout")
 +            nodes.append(
 +                NodeState(
-+                    stage,
-+                    layers,
-+                    w["memory_budget_bytes"],
-+                    w["torch_allocated_bytes"] - w["kv_capacity_bytes"],
-+                    w["weight_bytes_per_layer"],
-+                    kv_per_block,
-+                    w["num_blocks"],
-+                    w["active_kv_blocks"],
-+                    w.get("gpu_utilization_percent", 0),
-+                    w.get("block_cap"),
-+                    w.get(
-+                        "kv_payload_bytes_per_layer_block",
-+                        self.model.conditions.get("kv_payload_bytes_per_layer_block"),
++                    stage=stage,
++                    layers=layers,
++                    memory_budget=w["memory_budget_bytes"],
++                    non_kv_bytes=max(
++                        0, w["torch_allocated_bytes"] - w["kv_capacity_bytes"]
 +                    ),
++                    weight_bytes_per_layer=w["weight_bytes_per_layer"],
++                    kv_bytes_per_layer_block=w["kv_capacity_bytes"]
++                    / layers
++                    / w["num_blocks"],
++                    num_blocks=w["num_blocks"],
++                    used_blocks=used,
++                    gpu_utilization=w.get("gpu_utilization_percent", 0),
++                    block_cap=w.get("block_cap"),
++                    kv_payload_bytes_per_layer_block=w[
++                        "kv_payload_bytes_per_layer_block"
++                    ],
 +                    kv_budget_bytes=w.get("kv_budget_bytes"),
++                    sm_count=w.get("multiprocessors", 0),
++                    sm_clock_mhz=w.get("sm_clock_mhz", 0),
++                    sm_max_clock_mhz=w.get("max_sm_clock_mhz", 0),
++                    memory_bandwidth=w.get("memory_bandwidth_bytes_per_second", 0),
++                    memory_utilization=w.get("memory_bandwidth_utilization_percent", 0),
 +                )
 +            )
-+            for sample in w.get("workload_samples", []):
-+                if sample["sequence"] <= self.seen.get(stage, -1):
-+                    continue
-+                self.seen[stage] = sample["sequence"]
-+                if sample["timestamp"] < self.not_before:
-+                    continue
-+                if (
-+                    not 0
-+                    <= now - sample["timestamp"]
-+                    <= self.optimizer.config.stale_seconds
-+                ):
-+                    continue
-+                if not 0 < sample["gpu_ms"] < 60000:
-+                    continue
-+                key = self.model.compute_key(
-+                    stage,
-+                    sample["layers"],
-+                    sample["phase"],
-+                    sample["batch"],
-+                    sample["context"],
-+                    sample["tokens"],
-+                )
-+                self.model.update(key, sample["gpu_ms"], sample["timestamp"])
-+            last = w.get("stage_last")
-+            if (
-+                last
-+                and "batch" in last
-+                and (newest is None or last["timestamp"] > newest["timestamp"])
-+            ):
-+                newest = last
++        total_layers = sum(n.layers for n in nodes)
 +        if (
-+            newest is None
-+            or newest["timestamp"] < self.not_before
-+            or not 0 <= now - newest["timestamp"] <= self.optimizer.config.stale_seconds
++            workers[0]["layer_range"] != [0, nodes[0].layers]
++            or workers[1]["layer_range"] != [nodes[0].layers, total_layers]
++            or conditions.get("total_layers", total_layers) != total_layers
++            or any(n.num_blocks != reports["scheduler_num_blocks"] for n in nodes)
 +        ):
-+            raise ValueError("no fresh workload sample")
-+        timestamp = min(w["sample_time"] for w in workers)
-+        if timestamp < self.not_before:
-+            raise ValueError("waiting for post-migration node samples")
-+        expected_layers = self.model.conditions.get("total_layers")
-+        if expected_layers and sum(n.layers for n in nodes) != expected_layers:
-+            raise ValueError("inconsistent worker layer snapshots")
-+        used = max(n.used_blocks for n in nodes)
++            raise ValueError("inconsistent worker layer or KV snapshots")
++        if cfg.ewma:
++            for w, node in zip(workers, nodes):
++                for sample in w["workload_samples"]:
++                    if sample["sequence"] <= self.seen.get(node.stage, -1):
++                        continue
++                    self.seen[node.stage] = sample["sequence"]
++                    if (
++                        sample["timestamp"] >= self.not_before
++                        and sample["layers"] == node.layers
++                        and 0 < sample["gpu_ms"] < 60000
++                    ):
++                        key = self.model.compute_key(
++                            node.stage,
++                            node.layers,
++                            sample["phase"],
++                            sample["batch"],
++                            sample["context"],
++                            sample["tokens"],
++                            sample["prefill"],
++                        )
++                        self.model.update(key, sample["gpu_ms"], sample["timestamp"])
++        bins = [
++            row
++            for row in reports["workload_bins"]
++            if row["time"] >= max(self.not_before, now - reports["window_seconds"])
++        ]
++        load = self.phase_load(bins)
++        steps = sum(x.steps for x in load)
++        requests = sum(x.batch * x.steps for x in load)
++        resource_rows = [(r["time"], r["resources"]) for r in bins if "resources" in r]
 +        growth = 0
-+        if self.previous and timestamp > self.previous.timestamp:
-+            growth = (used - max(n.used_blocks for n in self.previous.nodes)) / (
-+                timestamp - self.previous.timestamp
-+            )
-+        self.model.update("load/growth_blocks_per_second", max(0, growth), timestamp)
-+        growth = self.model.predict("load/growth_blocks_per_second") or 0
++        if len(resource_rows) >= 2:
++            first, last = resource_rows[0], resource_rows[-1]
++            growth = max(0, (last[1][0] - first[1][0]) / (last[0] - first[0]))
++        waiting = reports["waiting_requests"]
++        bandwidth = self.model.predict("network/bytes_per_second") or (12 << 30)
 +        state = RuntimeState(
-+            timestamp,
-+            version,
-+            nodes[0].layers,
-+            sum(n.layers for n in nodes),
-+            nodes,
-+            newest["batch"],
-+            newest["context"],
-+            newest["tokens"],
-+            newest["phase"],
-+            max(0, growth),
-+            max(w["preemptions"] for w in workers),
-+            reports.get("waiting_requests", 0),
-+            reports["scheduler_paused"],
-+            newest["tokens"] * self.model.conditions["activation_bytes_per_token"],
-+            running=reports.get("running_requests"),
++            timestamp=timestamp,
++            version=version,
++            boundary=nodes[0].layers,
++            total_layers=total_layers,
++            nodes=nodes,
++            load=load,
++            window_seconds=reports["window_seconds"],
++            prefill_tokens=round(sum(x.prefill * x.steps for x in load)),
++            decode_tokens=round(sum(x.decode * x.steps for x in load)),
++            output_tokens=sum(x.outputs for x in load),
++            completed_output_tokens=reports.get("scheduler_output_tokens"),
++            batch=requests / max(1, steps),
++            context=sum(x.context * x.batch * x.steps for x in load) / max(1, requests),
++            peak_used_blocks=max(
++                used,
++                max((r[1][0] for r in resource_rows), default=0),
++                max((row.get("peak_blocks", 0) for row in bins), default=0),
++            ),
++            mean_used_blocks=(
++                sum(r[1][0] for r in resource_rows) / len(resource_rows)
++                if resource_rows
++                else used
++            ),
++            growth_blocks_per_second=growth,
++            preemptions=sum(v[-1] for row in bins for v in row["phases"].values()),
++            waiting=waiting,
++            mean_waiting=(
++                sum(r[1][3] for r in resource_rows) / len(resource_rows)
++                if resource_rows
++                else waiting
++            ),
++            running=reports["running_requests"],
++            paused=reports["scheduler_paused"],
++            activation_bytes_per_token=conditions.get(
++                "pp_payload_bytes_per_token",
++                2 * conditions.get("activation_bytes_per_token", 8192),
++            ),
++            block_size=workers[0]["block_size"],
++            network_bandwidth=bandwidth,
++            network_latency=self.model.predict("network/latency_seconds") or 50e-6,
++            migration_bandwidth=self.model.predict(
++                "migration_bandwidth/bytes_per_second"
++            )
++            or bandwidth,
 +        )
-+        self.previous = state
++        if cfg.ewma:
++            new_bins = [
++                row
++                for row in bins
++                if self.last_calibration < row["second"] < int(time.monotonic())
++                and row["time"] <= timestamp
++            ]
++            if new_bins:
++                self.model.calibrate_pipeline(state, self.phase_load(new_bins))
++                self.last_calibration = new_bins[-1]["second"]
 +        return state
 +
-+    def observe_migration(self, before, target, result):
++    def observe_migration(self, before, target, result, completed_outputs=None):
++        now = time.time()
++        self.optimizer.last_migration = now
++        self.not_before = now
++        if before is None or not self.optimizer.config.ewma:
++            return
 +        source = before.nodes[1 if target > before.boundary else 0]
++        metrics = result.get("metrics", {})
 +        kv_bytes = (
 +            abs(target - before.boundary)
 +            * source.transfer_bytes_per_block
 +            * source.used_blocks
 +        )
 +        key = self.optimizer.migration_key(before.boundary, target, kv_bytes)
-+        now = time.time()
 +        for metric in ("total", "pause"):
 +            self.model.update(key + "/" + metric, result[metric + "_ms"] / 1000, now)
-+        metrics = result.get("metrics", {})
-+        if metrics.get("communication_ms", 0) > 0:
++        if (
++            metrics.get("communication_ms", 0) > 0
++            and metrics.get("communication_bytes", 0) > 0
++        ):
 +            self.model.update(
-+                "network/bytes_per_second",
++                "migration_bandwidth/bytes_per_second",
 +                metrics["communication_bytes"] / (metrics["communication_ms"] / 1000),
 +                now,
 +            )
-+        duration = result["total_ms"] / 1000
-+        baseline = self.optimizer.evaluate(before, self.model, before.boundary, now)
-+        active_duration = max(0, duration - result["pause_ms"] / 1000)
-+        if active_duration > 0 and baseline.get("valid"):
-+            expected = active_duration / baseline["step_seconds"]
-+            interference = max(
-+                0,
-+                min(
-+                    1, 1 - metrics.get("inference_steps_during_migration", 0) / expected
-+                ),
-+            )
-+            self.model.update(key + "/interference", interference, now)
-+        self.optimizer.last_migration = now
-+        self.not_before = now
-+        self.previous = None
++        duration = (result["total_ms"] - result["pause_ms"]) / 1000
++        baseline = self.model.throughput(before, before.boundary)
++        if duration > 0 and baseline and baseline[0] > 0:
++            produced = None
++            if (
++                completed_outputs is not None
++                and before.completed_output_tokens is not None
++            ):
++                produced = completed_outputs - before.completed_output_tokens
++            elif "inference_steps_during_migration" in metrics:
++                produced = (
++                    metrics["inference_steps_during_migration"]
++                    * baseline[2]
++                    * baseline[0]
++                )
++            if produced is not None:
++                interference = 1 - produced / (duration * baseline[0])
++                self.model.update(
++                    key + "/interference", min(1, max(0, interference)), now
++                )
++        if gate_seconds := result.get("admission_seconds", 0):
++            self.model.update(key + "/gate", gate_seconds, now)
 +
-+    def transition(self, state, **details):
++    async def transition(self, state, **details):
 +        self.admission_state = state
-+        write_event(self.log_dir, "admission", state=state, **details)
++        await asyncio.to_thread(
++            write_event, self.log_dir, "admission", state=state, **details
++        )
 +
 +    async def migrate_with_admission(self, state, decision):
 +        cfg = self.optimizer.config
@@ -2617,215 +3056,211 @@ index 0000000000000000000000000000000000000000..4b8827b610d0d0339fa7db289dc1764e
 +        owner = uuid.uuid4().hex
 +        opened = False
 +        started = time.monotonic()
-+        queue_seconds = 0.0
++        queue_seconds = gate_seconds = 0.0
++        target = decision["target"]
 +        try:
 +            async with asyncio.timeout(cfg.admission_timeout), self.controller.lock:
-+                self.transition("PREPARING", target=decision["target"])
++                await self.transition("PREPARING", target=target)
 +                while True:
 +                    if self.stopping or self.controller.version != state.version:
 +                        raise ReconfigurationValidationError(
 +                            "admission cancelled or configuration changed"
 +                        )
-+                    capacity = await rpc(
-+                        "molink_migration_capacity", decision["target"]
-+                    )
++                    capacity = await rpc("molink_migration_capacity", target)
 +                    elapsed = time.monotonic() - started
 +                    if capacity["feasible"]:
++                        if opened:
++                            reports = await rpc("molink_resource_state")
++                            gate = await rpc("molink_admission_gate")
++                            state = await asyncio.to_thread(
++                                self.ingest, reports, state.version
++                            )
++                            candidate = await asyncio.to_thread(
++                                self.optimizer.decide,
++                                state,
++                                self.model,
++                                time.time(),
++                                gate_wait=elapsed,
++                                queue_seconds=gate["queue_seconds"],
++                                only=target,
++                            )
++                            if candidate["target"] != target:
++                                raise ReconfigurationValidationError(
++                                    "admission benefit no longer sufficient"
++                                )
++                            gate_seconds = elapsed
 +                        break
-+                    if not cfg.admission_control or elapsed >= cfg.admission_timeout:
-+                        raise ReconfigurationValidationError(
-+                            "admission capacity timeout"
-+                        )
++                    if cfg.mode != "full" or not cfg.admission_control:
++                        raise ReconfigurationValidationError(capacity["reason"])
++                    if capacity["reason"] != "referenced_kv_blocks":
++                        raise ReconfigurationValidationError(capacity["reason"])
 +                    if not opened:
-+                        # Cancellation can race the RPC acknowledgement.
 +                        opened = True
 +                        await rpc(
 +                            "molink_admission_gate",
 +                            "open",
 +                            owner,
-+                            cfg.admission_timeout - elapsed,
++                            max(0.001, cfg.admission_timeout - elapsed),
 +                        )
-+                        self.transition("RECLAIMING", capacity=capacity)
++                        await self.transition("RECLAIMING", capacity=capacity)
 +                    await asyncio.sleep(cfg.admission_poll_interval)
-+                    gate = await rpc("molink_admission_gate")
-+                    if gate["owner"] != owner:
-+                        raise ReconfigurationValidationError(
-+                            "admission lease expired or cancelled"
-+                        )
-+                    queue_seconds = gate["queue_seconds"]
-+                    reports = await rpc("molink_resource_state")
-+                    state = await asyncio.to_thread(self.ingest, reports, state.version)
-+                    decision = self.optimizer.decide(
-+                        state,
-+                        self.model,
-+                        time.time(),
-+                        reclaim=True,
-+                        gate_wait=time.monotonic() - started,
-+                        queue_seconds=queue_seconds,
-+                    )
-+                    self.latest = decision
-+                    self.transition(
-+                        "RECLAIMING",
-+                        decision=decision,
-+                        queue_seconds=queue_seconds,
-+                        gate=gate,
-+                    )
-+                    if decision["target"] == state.boundary:
-+                        raise ReconfigurationValidationError(
-+                            "admission benefit no longer sufficient"
-+                        )
 +                if opened:
-+                    # Bounded independently by EngineCore even if the frontend dies.
-+                    # Existing executor deadlines are 180 + 180 + 60 seconds.
++                    # Executor deadlines are 180 + 180 + 60 seconds.
 +                    await rpc("molink_admission_gate", "renew", owner, 480)
-+                self.transition(
-+                    "MIGRATING",
-+                    capacity=capacity,
-+                    gate_wait_seconds=time.monotonic() - started,
++                await self.transition(
++                    "MIGRATING", capacity=capacity, gate_wait_seconds=gate_seconds
 +                )
 +            result = await self.controller.reconfigure(
-+                decision["target"],
++                target,
 +                "async",
 +                expected_version=state.version,
 +                expected_boundary=state.boundary,
 +            )
 +            if opened:
 +                gate = await rpc("molink_admission_gate")
-+                queue_seconds = gate.get("queue_seconds", queue_seconds)
++                queue_seconds = gate["queue_seconds"]
 +            result["admission_queue_seconds"] = queue_seconds
-+            result["admission_seconds"] = time.monotonic() - started if opened else 0
-+            return state, decision, result
++            result["admission_seconds"] = gate_seconds
++            return state, result
 +        finally:
 +            try:
-+                self.transition("RECOVERING")
-+            finally:
-+                try:
-+                    if opened:
-+                        await asyncio.shield(
-+                            asyncio.wait_for(
-+                                rpc("molink_admission_gate", "close", owner), timeout=2
-+                            )
++                if opened:
++                    await asyncio.shield(
++                        asyncio.wait_for(
++                            rpc("molink_admission_gate", "close", owner), timeout=2
 +                        )
-+                finally:
-+                    self.transition(
-+                        "NORMAL",
-+                        duration_seconds=time.monotonic() - started,
-+                        queue_seconds=queue_seconds,
 +                    )
++            finally:
++                await self.transition("NORMAL", queue_seconds=queue_seconds)
 +
-+    async def tick(self):
-+        if self.admission_lock.locked():
-+            return
-+        async with self.admission_lock:
-+            await self._tick()
-+
-+    async def _tick(self):
-+        if self.controller.lock.locked():
-+            return
-+        version = self.controller.version
-+        reports = await self.controller.engine.engine_core.call_utility_async(
-+            "molink_resource_state"
-+        )
-+        if version != self.controller.version:
++    async def _migrate(self, state, decision, *, replay=False):
++        try:
++            if replay:
++                result = await self.controller.reconfigure(
++                    decision["target"], "async", expected_version=decision["version"]
++                )
++            else:
++                state, result = await self.migrate_with_admission(state, decision)
++        except (ReconfigurationValidationError, TimeoutError) as exc:
++            status, outcome = "validation_rejected", {"error": str(exc)}
++        except Exception as exc:
++            self.optimizer.failed = True
++            status, outcome = "failed", {"error": str(exc)}
++        else:
++            outputs = None
++            if state is not None and self.optimizer.config.ewma:
++                with suppress(ValueError, RuntimeError):
++                    reports = (
++                        await self.controller.engine.engine_core.call_utility_async(
++                            "molink_resource_state"
++                        )
++                    )
++                    outputs = reports["scheduler_output_tokens"]
 +            await asyncio.to_thread(
-+                write_event,
-+                self.log_dir,
-+                "decision",
-+                reason="configuration_changed",
-+                version=version,
++                self.observe_migration, state, decision["target"], result, outputs
 +            )
-+            return
-+        previous_updates = {k: e.updated for k, e in self.model.estimates.items()}
-+        state = await asyncio.to_thread(self.ingest, reports, version)
-+        updates = {
-+            k: asdict(e)
-+            for k, e in self.model.estimates.items()
-+            if e.updated > previous_updates.get(k, -1)
-+        }
++            status, outcome = "resumed", {"result": result}
 +        await asyncio.to_thread(
 +            write_event,
 +            self.log_dir,
-+            "model_update",
-+            estimates=updates,
-+            alpha=self.model.alpha,
-+            rejected=self.model.rejected,
++            "outcome",
++            status=status,
++            prediction=decision,
++            **outcome,
 +        )
++
++    async def tick(self):
++        if self.controller.lock.locked():
++            return
++        cfg = self.optimizer.config
++        version = self.controller.version
++        state = None
++        due = self.replay and self.replay[0][0] <= time.monotonic() - self.started
++        if self.monitor:
++            reports = await self.controller.engine.engine_core.call_utility_async(
++                "molink_resource_state"
++            )
++            try:
++                state = await asyncio.to_thread(self.ingest, reports, version)
++            except ValueError:
++                if not due:
++                    raise
++        if version != self.controller.version:
++            self.pending_target, self.confirmations = None, 0
++            return
++        if cfg.mode == "oracle-replay":
++            if due and not self.optimizer.failed:
++                at, target = self.replay[0]
++                if state is None:
++                    snapshot = await self.controller.state(True)
++                    current = next(
++                        w["layer_range"][1]
++                        for w in snapshot["workers"]
++                        if w["stage"] == 0
++                    )
++                else:
++                    current = state.boundary
++                self.replay.popleft()
++                self.latest = decision = {
++                    "target": target,
++                    "at_seconds": at,
++                    "version": version,
++                    "reason": "oracle_replay"
++                    if cfg.migration_enabled
++                    else "migration_disabled",
++                }
++                await asyncio.to_thread(
++                    write_event, self.log_dir, "decision", **decision
++                )
++                if cfg.migration_enabled and target != current:
++                    await self._migrate(state, decision, replay=True)
++            return
++        if state is None:
++            return
++        if cfg.mode == "static" or not cfg.auto_schedule:
++            self.latest = {
++                "state": asdict(state),
++                "target": state.boundary,
++                "reason": "static"
++                if cfg.mode == "static"
++                else "auto_schedule_disabled",
++            }
++            return
 +        decision = await asyncio.to_thread(
 +            self.optimizer.decide, state, self.model, time.time()
 +        )
-+        if self.optimizer.config.admission_control and any(
-+            c.get("reason") in ("intermediate_memory", "target_kv_capacity")
-+            for c in decision["candidates"]
-+        ):
-+            reclaim = self.optimizer.decide(
-+                state,
-+                self.model,
-+                time.time(),
-+                reclaim=True,
-+                gate_wait=self.optimizer.config.admission_timeout,
-+            )
-+
-+            def selected_cost(choice):
-+                return next(
-+                    (
-+                        c.get("cost_seconds", math.inf)
-+                        for c in choice["candidates"]
-+                        if c["boundary"] == choice["target"]
-+                    ),
-+                    math.inf,
-+                )
-+
-+            if selected_cost(reclaim) < selected_cost(decision):
-+                decision = reclaim
++        target = decision["target"]
++        if target == state.boundary:
++            self.pending_target, self.confirmations = None, 0
++        elif target == self.pending_target:
++            self.confirmations += 1
++        else:
++            self.pending_target, self.confirmations = target, 1
++        decision["confirmations"] = self.confirmations
++        decision["migration_enabled"] = cfg.migration_enabled
++        if target != state.boundary and self.confirmations < cfg.confirm_windows:
++            decision["reason"] = "awaiting_confirmation"
 +        self.latest = decision
 +        await asyncio.to_thread(write_event, self.log_dir, "decision", **decision)
-+        if decision["target"] != state.boundary:
-+            try:
-+                state, decision, result = await self.migrate_with_admission(
-+                    state, decision
-+                )
-+            except (ReconfigurationValidationError, TimeoutError) as exc:
-+                await asyncio.to_thread(
-+                    write_event,
-+                    self.log_dir,
-+                    "outcome",
-+                    status="validation_rejected",
-+                    error=str(exc),
-+                    decision=decision,
-+                )
-+            except Exception as exc:
-+                self.optimizer.failed = True
-+                await asyncio.to_thread(
-+                    write_event,
-+                    self.log_dir,
-+                    "outcome",
-+                    status="failed",
-+                    error=str(exc),
-+                    decision=decision,
-+                )
-+            else:
-+                await asyncio.to_thread(
-+                    self.observe_migration, state, decision["target"], result
-+                )
-+                await asyncio.to_thread(
-+                    write_event,
-+                    self.log_dir,
-+                    "outcome",
-+                    status="resumed",
-+                    result=result,
-+                    prediction=decision,
-+                )
-+        await asyncio.to_thread(self.model.save, self.profile_path)
++        if (
++            cfg.migration_enabled
++            and target != state.boundary
++            and self.confirmations >= cfg.confirm_windows
++        ):
++            self.pending_target, self.confirmations = None, 0
++            await self._migrate(state, decision)
 +
 +    async def run(self):
 +        while not self.stopping:
++            started = time.monotonic()
 +            try:
 +                await self.tick()
 +            except Exception as exc:
++                self.pending_target, self.confirmations = None, 0
 +                await asyncio.to_thread(
 +                    write_event, self.log_dir, "sample_error", error=str(exc)
 +                )
-+            await asyncio.sleep(self.interval)
++            await asyncio.sleep(max(0, self.interval - (time.monotonic() - started)))
 +
 +    def start(self):
 +        self.task = asyncio.create_task(self.run())
@@ -2844,6 +3279,7 @@ index 0000000000000000000000000000000000000000..4b8827b610d0d0339fa7db289dc1764e
 +            "latest": self.latest,
 +            "config": asdict(self.optimizer.config),
 +            "model_buckets": len(self.model.estimates),
++            "replay_remaining": len(self.replay),
 +        }
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/security.py b/vllm/distributed/pp_reconfigure/adaptive/security.py
 new file mode 100644
@@ -4537,7 +4973,7 @@ index 0000000000000000000000000000000000000000..d53ed2edeb3f95e65c2d4d43af962f01
 +            raise ValueError("old resource cleanup has not started")
 diff --git a/vllm/distributed/pp_reconfigure/monitor.py b/vllm/distributed/pp_reconfigure/monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd01d7c65f5
+index 0000000000000000000000000000000000000000..aa816b2a1463ed91a49eeb21fc2c5fe9376a5b56
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/monitor.py
 @@ -0,0 +1,209 @@
@@ -4545,14 +4981,18 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
 +import json
++import math
 +import os
 +import socket
 +import threading
 +import time
 +from collections import deque
++from functools import cached_property
 +from pathlib import Path
 +
 +import torch
++
++import vllm.envs as envs
 +
 +
 +def write_event(directory: str, phase: str, **fields) -> None:
@@ -4577,88 +5017,75 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +
 +
 +class StageMonitor:
-+    """Nonblocking CUDA event timings; NVML counters are read only on polling."""
++    """Sample forwards with reusable CUDA events and consume them off-thread."""
 +
-+    def __init__(self):
++    def __init__(self, sample_stride=8):
++        if sample_stride < 1:
++            raise ValueError("timing stride must be positive")
++        self.sample_stride = sample_stride
 +        self.pending: deque[tuple] = deque()
-+        self.samples: deque[dict[str, float | int]] = deque(maxlen=256)
++        self.available: list[tuple] = []
++        self.samples: deque[dict] = deque(maxlen=256)
 +        self.lock = threading.Lock()
-+        self.request_blocks: dict[str, set[int]] = {}
-+        self.kv_state_time = time.time()
 +        self.steps = 0
-+        self.preemptions = 0
++        self.last_phase = None
 +        self.dropped = 0
 +
-+    def begin(self):
++    def begin(self, output, v2):
++        prefill, decode, context, *_ = output.molink_workload
++        phase = "mixed" if prefill and decode else "prefill" if prefill else "decode"
++        self.steps += 1
++        if phase == self.last_phase and self.steps % self.sample_stride:
++            return None
++        self.last_phase = phase
 +        with self.lock:
-+            self._collect()
-+            if len(self.pending) >= 256:
++            if len(self.pending) >= 64:
 +                self.dropped += 1
 +                return None
-+        start = torch.cuda.Event(enable_timing=True)
-+        end = torch.cuda.Event(enable_timing=True)
-+        start.record()
-+        return start, end
-+
-+    def end(self, events, tokens, workload=None):
-+        if events is not None:
-+            events[1].record()
-+        with self.lock:
-+            if events is not None:
-+                self.pending.append(
-+                    (*events, tokens, workload or {}, self.steps, time.time())
-+                )
-+            self.steps += 1
-+
-+    def collect(self):
-+        with self.lock:
-+            self._collect()
-+
-+    def _collect(self):
-+        while self.pending and self.pending[0][1].query():
-+            start, end, tokens, workload, sequence, timestamp = self.pending.popleft()
-+            self.samples.append(
-+                {
-+                    "gpu_ms": start.elapsed_time(end),
-+                    "tokens": tokens,
-+                    "sequence": sequence,
-+                    "timestamp": timestamp,
-+                    **workload,
-+                }
++            events = (
++                self.available.pop()
++                if self.available
++                else tuple(torch.cuda.Event(enable_timing=True) for _ in range(2))
 +            )
++        if not v2:
++            events[0].record()
++        return events
 +
-+    def update_requests(self, output):
-+        """Mirror scheduler block assignments on CPU, including shared prefixes."""
++    def end(self, events, output, layers):
++        events[1].record()
++        prefill, decode, context, *_ = output.molink_workload
++        batch = len(output.num_scheduled_tokens)
 +        with self.lock:
-+            self.preemptions += len(output.preempted_req_ids or ())
-+            for req_id in output.finished_req_ids | (output.preempted_req_ids or set()):
-+                self.request_blocks.pop(req_id, None)
-+            for request in output.scheduled_new_reqs:
-+                self.request_blocks[request.req_id] = set(request.block_ids[0])
-+            cached = output.scheduled_cached_reqs
-+            for req_id, blocks in zip(cached.req_ids, cached.new_block_ids):
-+                if blocks is None:
-+                    continue
-+                if req_id in cached.resumed_req_ids:
-+                    self.request_blocks[req_id] = set(blocks[0])
-+                else:
-+                    self.request_blocks.setdefault(req_id, set()).update(blocks[0])
-+            self.kv_state_time = time.time()
++            self.pending.append(
++                (
++                    events,
++                    {
++                        "tokens": prefill + decode,
++                        "prefill": prefill,
++                        "decode": decode,
++                        "batch": batch,
++                        "context": context / batch,
++                        "phase": self.last_phase,
++                        "layers": layers,
++                        "sequence": self.steps,
++                        "timestamp": time.time(),
++                    },
++                )
++            )
 +
 +    def snapshot(self, worker):
 +        with self.lock:
-+            self._collect()
++            while self.pending and self.pending[0][0][1].query():
++                events, sample = self.pending.popleft()
++                sample["gpu_ms"] = events[0].elapsed_time(events[1])
++                self.samples.append(sample)
++                self.available.append(events)
 +            samples = list(self.samples)
-+            steps, dropped = self.steps, self.dropped
-+            used_blocks = len(set().union(*self.request_blocks.values()) - {0})
-+            active_requests = len(self.request_blocks)
-+            kv_state_time = self.kv_state_time
 +        from vllm.distributed.parallel_state import get_pp_group
-+        from vllm.utils.import_utils import import_pynvml
 +
 +        runner = worker.model_runner
 +        config = runner.kv_cache_config
-+        capacity = sum(t.size for t in config.kv_cache_tensors[:1])
++        capacity = sum(t.size for t in config.kv_cache_tensors)
 +        if runner.kv_caches and hasattr(runner.kv_caches[0], "_pp_reconfigure"):
 +            pools = {cache._pp_reconfigure[0] for cache in runner.kv_caches}
 +            capacity = sum(pool.allocated_bytes for pool in pools)
@@ -4670,15 +5097,14 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +        reserved = torch.accelerator.memory_reserved(worker.device)
 +        workload_samples = {}
 +        for sample in samples:
-+            if "phase" in sample:
-+                key = (
-+                    sample["phase"],
-+                    sample["batch"],
-+                    max(1, int(sample["context"])).bit_length(),
-+                    max(1, int(sample["tokens"])).bit_length(),
-+                    sample["layers"],
-+                )
-+                workload_samples[key] = sample
++            key = (
++                sample["phase"],
++                math.ceil(math.log2(max(1, sample["batch"]))),
++                math.ceil(math.log2(max(1, sample["context"]))),
++                math.ceil(math.log2(max(1, sample["tokens"]))),
++                sample["layers"],
++            )
++            workload_samples[key] = sample
 +        result = {
 +            "host": socket.gethostname(),
 +            "pid": os.getpid(),
@@ -4687,20 +5113,21 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +            "device_index": worker.device.index,
 +            "stage": get_pp_group().rank_in_group,
 +            "sample_time": time.time(),
-+            "steps": steps,
++            "steps": self.steps,
 +            "timing_samples": len(samples),
-+            "timing_dropped": dropped,
++            "timing_dropped": self.dropped,
 +            "stage_gpu_ms_mean": (
 +                sum(s["gpu_ms"] for s in samples) / len(samples) if samples else None
 +            ),
 +            "stage_last": samples[-1] if samples else None,
++            "batch_invariant": envs.VLLM_BATCH_INVARIANT,
++            "dtype": str(worker.model_config.dtype).removeprefix("torch."),
 +            "compute_timing_scope": "forward_after_pp_receive"
 +            if worker.use_v2_model_runner
 +            else "runner",
 +            "workload_samples": sorted(
 +                workload_samples.values(), key=lambda s: s["sequence"]
-+            )[-24:],
-+            "preemptions": self.preemptions,
++            )[-48:],
 +            "memory_budget_bytes": min(
 +                int(total * worker.vllm_config.cache_config.gpu_memory_utilization),
 +                device_free + reserved,
@@ -4708,7 +5135,7 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +            "weight_bytes_per_layer": (
 +                sum(
 +                    t.numel() * t.element_size()
-+                    for t in decoder.layers[decoder.start_layer].state_dict().values()
++                    for t in decoder.layers[decoder.start_layer].parameters()
 +                )
 +                if decoder is not None
 +                else 0
@@ -4716,6 +5143,8 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +            "num_blocks": config.num_blocks,
 +            "block_size": config.kv_cache_groups[0].kv_cache_spec.block_size,
 +            "block_cap": worker.vllm_config.cache_config.num_gpu_blocks_override,
++            "stack_size": envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
++            "kv_budget_bytes": worker.vllm_config.cache_config.kv_cache_memory_bytes,
 +            "kv_payload_bytes_per_layer_block": config.kv_cache_groups[
 +                0
 +            ].kv_cache_spec.page_size_bytes,
@@ -4723,33 +5152,40 @@ index 0000000000000000000000000000000000000000..d5095ff6fd0c4a6ce4cbcf12b231fbd0
 +                getattr(decoder, "start_layer", None),
 +                getattr(decoder, "end_layer", None),
 +            ],
-+            "active_requests": active_requests,
-+            "active_kv_blocks": used_blocks,
-+            "kv_cache_usage": used_blocks / max(1, config.num_blocks - 1),
-+            "kv_usage_source": "worker_block_assignments",
-+            "kv_state_time": kv_state_time,
++            "multiprocessors": properties.multi_processor_count,
 +            "total_memory_bytes": total,
-+            **memory_metrics(
-+                allocated,
-+                reserved,
-+                capacity,
-+                capacity * used_blocks // config.num_blocks,
-+                total,
-+            ),
++            **memory_metrics(allocated, reserved, capacity, 0, total),
 +        }
 +        try:
-+            nvml = import_pynvml()
-+            nvml.nvmlInit()
-+            handle = nvml.nvmlDeviceGetHandleByUUID(f"GPU-{properties.uuid}")
++            nvml, handle = self.nvml
 +            util = nvml.nvmlDeviceGetUtilizationRates(handle)
 +            result.update(
 +                gpu_utilization_percent=util.gpu,
 +                memory_bandwidth_utilization_percent=util.memory,
-+                device_memory_used_bytes=nvml.nvmlDeviceGetMemoryInfo(handle).used,
++                sm_clock_mhz=nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_SM),
++                max_sm_clock_mhz=nvml.nvmlDeviceGetMaxClockInfo(
++                    handle, nvml.NVML_CLOCK_SM
++                ),
++                memory_bandwidth_bytes_per_second=(
++                    2
++                    * nvml.nvmlDeviceGetMaxClockInfo(handle, nvml.NVML_CLOCK_MEM)
++                    * 1e6
++                    * nvml.nvmlDeviceGetMemoryBusWidth(handle)
++                    / 8
++                ),
 +            )
 +        except Exception as exc:
 +            result["nvml_error"] = str(exc)
 +        return result
++
++    @cached_property
++    def nvml(self):
++        from vllm.utils.import_utils import import_pynvml
++
++        nvml = import_pynvml()
++        nvml.nvmlInit()
++        properties = torch.cuda.get_device_properties()
++        return nvml, nvml.nvmlDeviceGetHandleByUUID(f"GPU-{properties.uuid}")
 diff --git a/vllm/distributed/pp_reconfigure/network_profile.py b/vllm/distributed/pp_reconfigure/network_profile.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..6dd71491dba12553c713d37b347ab11a7ba28185
@@ -5002,17 +5438,18 @@ index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e8628
 +    return payload
 diff --git a/vllm/distributed/pp_reconfigure/profile.py b/vllm/distributed/pp_reconfigure/profile.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b8c22049c4e7e46f819e973296ac0512ec717bc
+index 0000000000000000000000000000000000000000..088901ca2a3517456f4297a35641e238e2699a68
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/profile.py
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,266 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""Calibrate the adaptive PP model against a running local server."""
++"""Calibrate representative PP workloads against a running local server."""
 +
 +import argparse
 +import asyncio
 +import hashlib
++import itertools
 +import json
 +import time
 +from contextlib import suppress
@@ -5023,6 +5460,7 @@ index 0000000000000000000000000000000000000000..9b8c22049c4e7e46f819e973296ac051
 +from vllm.distributed.pp_reconfigure.adaptive.model import PerformanceModel
 +from vllm.distributed.pp_reconfigure.adaptive.optimizer import (
 +    OptimizerConfig,
++    partition_boundaries,
 +)
 +from vllm.distributed.pp_reconfigure.adaptive.runtime import AdaptiveScheduler
 +
@@ -5030,10 +5468,7 @@ index 0000000000000000000000000000000000000000..9b8c22049c4e7e46f819e973296ac051
 +class HTTPController:
 +    def __init__(self, client, url):
 +        self.client, self.url = client, url
-+        self.version = 0
-+        self.lock = asyncio.Lock()
-+        self.engine = self
-+        self.engine_core = self
++        self.requests = itertools.count()
 +
 +    async def request(self, method, path, body=None):
 +        async with self.client.request(method, self.url + path, json=body) as response:
@@ -5042,155 +5477,198 @@ index 0000000000000000000000000000000000000000..9b8c22049c4e7e46f819e973296ac051
 +                raise RuntimeError(f"{response.status}: {result}")
 +            return result
 +
-+    async def call_utility_async(self, method, *args):
-+        if method != "molink_resource_state":
-+            raise ValueError(f"unsupported utility: {method}")
-+        result = await self.request("GET", "/molink/resource_status")
-+        self.version = result.get("configuration_version", self.version)
-+        return result
++    async def reconfigure(self, boundary):
++        return await self.request(
++            "POST", "/molink/reconfigure", {"boundary": boundary, "mode": "async"}
++        )
 +
-+    async def reconfigure(self, boundary, mode="async", **kwargs):
-+        async with self.lock:
-+            self.version += 1
-+            return await self.request(
-+                "POST",
-+                "/molink/reconfigure",
-+                {"boundary": boundary, "mode": mode, **kwargs},
-+            )
++    async def resources(self):
++        return await self.request("GET", "/molink/resource_status")
 +
 +    async def state(self):
-+        result = await self.request("GET", "/molink/monitor")
-+        self.version = result.get("configuration_version", self.version)
-+        return result
++        return await self.request("GET", "/molink/monitor")
 +
 +
-+def append(path, data):
-+    with path.open("a") as stream:
-+        stream.write(json.dumps(data) + "\n")
-+
-+
-+async def generate(control, batch, context, output):
++async def generate(control, batch, context, output, started=None):
 +    async def one():
++        request = next(control.requests)
 +        payload = {
 +            "model": control.model_name,
-+            "prompt": [42] * context,
++            "prompt": [100 + request % 30000] + [42] * (context - 1),
 +            "max_tokens": output,
 +            "temperature": 0,
 +            "seed": 42,
 +            "ignore_eos": True,
 +        }
-+        result = await control.request("POST", "/v1/completions", payload)
-+        if result["usage"]["completion_tokens"] != output:
++        if started is None:
++            result = await control.request("POST", "/v1/completions", payload)
++            usage = result["usage"]
++        else:
++            payload.update(stream=True, stream_options={"include_usage": True})
++            async with control.client.post(
++                control.url + "/v1/completions", json=payload
++            ) as response:
++                response.raise_for_status()
++                usage = None
++                async for line in response.content:
++                    if not line.startswith(b"data: {"):
++                        continue
++                    event = json.loads(line[6:])
++                    if event.get("choices"):
++                        started.set()
++                    if event.get("usage"):
++                        usage = event["usage"]
++        if not usage or usage["completion_tokens"] != output:
 +            raise RuntimeError("calibration request did not complete")
 +
 +    await asyncio.gather(*(one() for _ in range(batch)))
 +
 +
-+async def profile(control, args, out):
++async def collect(control, scheduler, phase, boundary, started):
++    deadline = time.monotonic() + 12
++    while time.monotonic() < deadline:
++        reports = await control.resources()
++        with suppress(ValueError):
++            state = scheduler.ingest(reports, reports["configuration_version"])
++            if state.boundary == boundary and all(
++                any(
++                    sample["phase"] == phase
++                    and sample["timestamp"] >= started
++                    and sample["layers"] == node.layers
++                    for sample in worker["metrics"]["workload_samples"]
++                )
++                for worker, node in zip(
++                    sorted(reports["workers"], key=lambda w: w["stage"]), state.nodes
++                )
++            ):
++                return state
++        await asyncio.sleep(0.5)
++    raise RuntimeError(f"missing paired {phase} timing samples at boundary {boundary}")
++
++
++async def typical_loads(control, scheduler, boundary):
++    started = time.time()
++    await generate(control, 1, 64, 1)
++    await generate(control, 4, 192, 1)
++    await collect(control, scheduler, "prefill", boundary, started)
++
++    started = time.time()
++    await generate(control, 1, 64, 32)
++    await generate(control, 4, 192, 64)
++    await collect(control, scheduler, "decode", boundary, started)
++
++    started = time.time()
++    first_token = asyncio.Event()
++    async with asyncio.TaskGroup() as group:
++        group.create_task(generate(control, 4, 64, 128, first_token))
++        await asyncio.wait_for(first_token.wait(), 30)
++        await generate(control, 2, 384, 8)
++    return await collect(control, scheduler, "mixed", boundary, started)
++
++
++async def calibrate_migration(control, scheduler, boundary, target):
++    first_token = asyncio.Event()
++    finished = asyncio.Event()
++
++    async def sustain_decode(started, done):
++        while not done.is_set():
++            await generate(control, 2, 64, 96, started)
++
++    async with asyncio.TaskGroup() as group:
++        group.create_task(sustain_decode(first_token, finished))
++        try:
++            await asyncio.wait_for(first_token.wait(), 30)
++            state = await collect(
++                control, scheduler, "decode", boundary, time.time() - 10
++            )
++            result = await control.reconfigure(target)
++            reports = await control.resources()
++            scheduler.observe_migration(
++                state, target, result, reports.get("scheduler_output_tokens")
++            )
++        finally:
++            finished.set()
++    key = scheduler.optimizer.migration_key(
++        boundary,
++        target,
++        abs(target - boundary)
++        * state.nodes[0].transfer_bytes_per_block
++        * state.nodes[0].used_blocks,
++    )
++    if scheduler.model.predict(key + "/interference") is None:
++        scheduler.model.update(key + "/interference", 1.0, time.time())
++    return result
++
++
++async def profile(control, args, out, initial):
 +    path = out / "profile.json"
-+    config = json.loads(Path(args.model, "config.json").read_text())
-+    state = await control.state()
++    config_file = Path(args.model, "config.json").read_bytes()
++    config = json.loads(config_file)
++    workers = sorted(initial["workers"], key=lambda w: w["stage"])
++    if args.stack != workers[0].get("stack_size", args.stack):
++        raise ValueError("profile stack size must match the serving runtime")
++    gpu_uuids = [w["gpu_uuid"] for w in workers]
++    network_file = out / "network.json"
++    network = json.loads(network_file.read_text()) if network_file.exists() else {}
++    if network.get("conditions", {}).get("gpu_uuids", gpu_uuids) != gpu_uuids:
++        raise ValueError("network profile GPU order does not match the serving runtime")
 +    conditions = {
 +        "model": str(Path(args.model).resolve()),
-+        "config_sha256": hashlib.sha256(
-+            Path(args.model, "config.json").read_bytes()
-+        ).hexdigest(),
-+        "gpu_uuids": [
-+            w["gpu_uuid"] for w in sorted(state["workers"], key=lambda w: w["stage"])
-+        ],
-+        "activation_bytes_per_token": config["hidden_size"] * 2,
++        "config_sha256": hashlib.sha256(config_file).hexdigest(),
++        "gpu_uuids": gpu_uuids,
++        "pp_payload_bytes_per_token": 2 * config["hidden_size"] * 2,
 +        "total_layers": config["num_hidden_layers"],
-+        "block_size": state["workers"][0].get("block_size", 16),
-+        "kv_payload_bytes_per_layer_block": state["workers"][0].get(
++        "block_size": workers[0]["block_size"],
++        "kv_payload_bytes_per_layer_block": workers[0][
 +            "kv_payload_bytes_per_layer_block"
-+        ),
++        ],
 +        "stack_size": args.stack,
-+        "dtype": "bfloat16",
-+        "compute_timing_scope": state["workers"][0].get("compute_timing_scope"),
-+        "source": "live_profile",
-+        "network_conditions": json.loads((out / "network.json").read_text()).get(
-+            "conditions"
-+        ),
++        "dtype": workers[0]["dtype"],
++        "batch_invariant": workers[0]["batch_invariant"],
++        "compute_timing_scope": workers[0]["compute_timing_scope"],
++        "source": "representative_live_profile",
++        "network_conditions": network.get("conditions"),
 +    }
-+    if (
-+        path.exists()
-+        and not args.force
-+        and PerformanceModel.load(path, conditions).compute_baseline
-+    ):
-+        print("Reusing matching profile", flush=True)
-+        return
++    if path.exists() and not args.force:
++        with suppress(ValueError):
++            if PerformanceModel.load(path, conditions).compute_baseline:
++                print("Reusing matching profile", flush=True)
++                return
 +    model = PerformanceModel(args.alpha)
 +    model.conditions = conditions
-+    network = json.loads((out / "network.json").read_text())
-+    for metric in ("latency_seconds", "bytes_per_second"):
-+        model.update("network/" + metric, network[metric], network["timestamp"])
-+    model.save(path)
++    if network:
++        for metric in ("latency_seconds", "bytes_per_second"):
++            model.update("network/" + metric, network[metric], network["timestamp"])
 +    scheduler = AdaptiveScheduler(
-+        control,
-+        path,
-+        str(out / "profile_decisions"),
-+        OptimizerConfig(stack_size=args.stack),
++        None, None, None, OptimizerConfig(stack_size=args.stack), model=model
 +    )
++    total = config["num_hidden_layers"]
++    legal = partition_boundaries(total, args.stack)
++    initial_boundary = workers[0]["layer_range"][1]
++    if initial_boundary not in legal:
++        raise ValueError("initial boundary is not stack aligned")
++    anchors = sorted(
++        {
++            min(legal, key=lambda b: abs(b - total * fraction))
++            for fraction in (0.375, 0.5, 0.625)
++        }
++    )
++    boundary = initial_boundary
 +    scheduler.not_before = time.time()
-+    boundaries = list(range(args.stack, config["num_hidden_layers"], args.stack))
-+    for boundary in boundaries + boundaries[::-1]:
-+        current = await control.state()
-+        old = current["workers"][0]["layer_range"][1]
-+        if boundary != old:
-+            result = await control.reconfigure(boundary)
-+            scheduler.not_before = time.time()
-+            append(
-+                out / "profile_migrations.jsonl", {"before": current, "result": result}
-+            )
-+            source = next(
-+                w
-+                for w in current["workers"]
-+                if w["stage"] == (1 if boundary > old else 0)
-+            )
-+            layers = source["layer_range"][1] - source["layer_range"][0]
-+            page_bytes = source.get("kv_payload_bytes_per_layer_block")
-+            size = (
-+                abs(boundary - old) * page_bytes * source["active_kv_blocks"]
-+                if page_bytes is not None
-+                else abs(boundary - old) * source["kv_used_bytes"] / layers
-+            )
-+            key = scheduler.optimizer.migration_key(old, boundary, size)
-+            for metric in ("total", "pause"):
-+                scheduler.model.update(
-+                    key + "/" + metric, result[metric + "_ms"] / 1000, time.time()
-+                )
-+            # Idle migrations use a conservative service-interference bound.
-+            scheduler.model.update(key + "/interference", 1.0, time.time())
-+        for batch, context in ((1, 32), (4, 32), (4, 128)):
-+            task = asyncio.create_task(generate(control, batch, context, 128))
-+            while not task.done():
-+                reports = await control.call_utility_async("molink_resource_state")
-+                reports["model_sample_not_before"] = scheduler.not_before
-+                append(out / "profile_samples.jsonl", reports)
-+                with suppress(ValueError):
-+                    scheduler.ingest(reports, control.version)
-+                await asyncio.sleep(0.2)
-+            await task
-+            # Capture events completed just before the requests finished.
-+            deadline = time.monotonic() + 10
-+            while True:
-+                await asyncio.sleep(0.2)
-+                reports = await control.call_utility_async("molink_resource_state")
-+                reports["model_sample_not_before"] = scheduler.not_before
-+                append(out / "profile_samples.jsonl", reports)
-+                try:
-+                    scheduler.ingest(reports, control.version)
-+                    break
-+                except ValueError:
-+                    if time.monotonic() >= deadline:
-+                        raise
-+        scheduler.model.save(path)
++    await typical_loads(control, scheduler, boundary)
++    for target in [b for b in anchors if b != boundary] + [initial_boundary]:
++        if target == boundary:
++            continue
++        await calibrate_migration(control, scheduler, boundary, target)
++        boundary = target
++        if boundary != initial_boundary:
++            await typical_loads(control, scheduler, boundary)
 +        print(
-+            f"Profile boundary {boundary}: {len(scheduler.model.estimates)} buckets",
++            f"Calibrated boundary {boundary}, {len(model.estimates)} buckets",
 +            flush=True,
 +        )
-+    scheduler.model.freeze_compute_baseline()
-+    scheduler.model.save(path)
++    model.freeze_compute_baseline()
++    model.save(path)
 +
 +
 +async def run(args):
@@ -5207,7 +5685,7 @@ index 0000000000000000000000000000000000000000..9b8c22049c4e7e46f819e973296ac051
 +            w["layer_range"][1] for w in initial["workers"] if w["stage"] == 0
 +        )
 +        try:
-+            await profile(control, args, out)
++            await profile(control, args, out, initial)
 +        finally:
 +            current = await control.state()
 +            if (
@@ -5304,79 +5782,27 @@ index 0000000000000000000000000000000000000000..719b46a389fb4e436fb7dedcd88af7b6
 +    pool.num_gpu_blocks = plan["capacity"]
 diff --git a/vllm/distributed/pp_reconfigure/resource_monitor.py b/vllm/distributed/pp_reconfigure/resource_monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf0f07a6212c7b9f31b6b17b871d26484901d561
+index 0000000000000000000000000000000000000000..c0212acda5d77c4e0233a795b6db3f22e236ebc4
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/resource_monitor.py
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,43 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""Periodic resource snapshots exchanged over the existing PP NCCL group."""
++"""Low-frequency worker-local resource sampling for the PP executor."""
 +
-+import json
-+import math
-+import os
-+import socket
 +import threading
 +import time
-+from collections import deque
-+from typing import Any
-+
-+import torch
 +
 +from vllm.distributed.pp_reconfigure.monitor import write_event
 +
-+DEFAULT_LOG_DIR = "runtime/resources"
-+FRAME_BYTES = 16384
-+
-+
-+def pack_report(report):
-+    data = json.dumps(report).encode()
-+    if len(data) > FRAME_BYTES - 4:
-+        data = json.dumps(
-+            {
-+                "stage": report["stage"],
-+                "pid": report["pid"],
-+                "sequence": report["sequence"],
-+                "sample_error": "resource report exceeds frame capacity",
-+            }
-+        ).encode()
-+    frame = bytearray(FRAME_BYTES)
-+    frame[:4] = len(data).to_bytes(4, "little")
-+    frame[4 : 4 + len(data)] = data
-+    return torch.frombuffer(frame, dtype=torch.uint8)
-+
-+
-+def unpack_report(frame):
-+    data = frame.numpy().tobytes()
-+    size = int.from_bytes(data[:4], "little")
-+    if not 0 < size <= FRAME_BYTES - 4:
-+        raise ValueError("invalid resource report length")
-+    report = json.loads(data[4 : 4 + size])
-+    for field in ("stage", "pid", "sequence"):
-+        if type(report.get(field)) is not int:
-+            raise ValueError(f"{field} must be an integer")
-+    if report["stage"] not in (0, 1) or report["pid"] <= 0 or report["sequence"] <= 0:
-+        raise ValueError("invalid resource report identity")
-+    return report
-+
 +
 +class ResourceMonitor:
-+    """Sample independently; publish on the worker main thread in RPC order."""
-+
-+    def __init__(self, stage, sample, interval=1.0, log_dir=DEFAULT_LOG_DIR):
-+        if stage not in (0, 1) or not math.isfinite(interval) or interval <= 0:
-+            raise ValueError("requires stage 0/1 and a finite positive interval")
++    def __init__(self, stage, sample, interval, log_dir):
 +        self.stage = stage
 +        self.sample = sample
 +        self.interval = interval
 +        self.log_dir = log_dir
-+        self.sequence = 0
-+        self.sample_sequence = 0
-+        self.lock = threading.Lock()
-+        self.latest: dict[str, Any] = {}
-+        self.reports: dict[int, dict[str, Any]] = {}
-+        self.counts = {0: 0, 1: 0}
-+        self.pending: deque[tuple] = deque()
++        self.latest = None
 +        self.stop_event = threading.Event()
 +        self.thread = threading.Thread(
 +            target=self._run, name=f"MoLinkResourceMonitor-{stage}", daemon=True
@@ -5385,139 +5811,20 @@ index 0000000000000000000000000000000000000000..cf0f07a6212c7b9f31b6b17b871d2648
 +    def start(self):
 +        self.thread.start()
 +
-+    def sample_once(self):
-+        self.sample_sequence += 1
-+        try:
-+            result = self.sample()
-+        except Exception as exc:
-+            result = {"sample_time": time.time(), "sample_error": str(exc)}
-+        result.update(
-+            stage=self.stage, pid=os.getpid(), sample_sequence=self.sample_sequence
-+        )
-+        with self.lock:
-+            self.latest = result
-+        write_event(
-+            self.log_dir, f"stage-{self.stage}-monitor", event="local_sample", **result
-+        )
-+
 +    def _run(self):
 +        while not self.stop_event.is_set():
-+            self.collect_reports()
-+            self.sample_once()
++            try:
++                report = self.sample()
++            except Exception as exc:
++                report = {
++                    "stage": self.stage,
++                    "sample_time": time.time(),
++                    "sample_error": str(exc),
++                }
++            self.latest = report
++            if self.log_dir:
++                write_event(self.log_dir, f"stage-{self.stage}-monitor", **report)
 +            self.stop_event.wait(self.interval)
-+
-+    def publish(self, group, device):
-+        """Called by the same collective RPC on both workers, never a timer thread."""
-+        if group.world_size != 2 or group.rank_in_group != self.stage:
-+            raise ValueError("resource reporting requires the existing PP2 group")
-+        self.sequence += 1
-+        with self.lock:
-+            report = {
-+                **self.latest,
-+                "stage": self.stage,
-+                "pid": os.getpid(),
-+                "sequence": self.sequence,
-+            }
-+        if device.type == "cpu":
-+            gathered = group.all_gather(pack_report(report), dim=0).reshape(
-+                2, FRAME_BYTES
-+            )
-+            self._receive(report, gathered, group.unique_name, 0.0)
-+            return self.snapshot()
-+        with torch.accelerator.device_index(device.index):
-+            start = torch.cuda.Event(enable_timing=True)
-+            end = torch.cuda.Event(enable_timing=True)
-+            start.record()
-+            frame = pack_report(report).to(device, non_blocking=True)
-+            # Keep collective ordering on the existing PP stream and communicator.
-+            gathered = group.all_gather(frame, dim=0).reshape(2, FRAME_BYTES)
-+            host = torch.empty((2, FRAME_BYTES), dtype=torch.uint8, pin_memory=True)
-+            host.copy_(gathered, non_blocking=True)
-+            end.record()
-+        with self.lock:
-+            self.pending.append((start, end, host, report, group.unique_name))
-+        return self.snapshot()
-+
-+    def collect_reports(self):
-+        """Only consume completed D2H copies; never synchronize an inference stream."""
-+        while True:
-+            with self.lock:
-+                if not self.pending or not self.pending[0][1].query():
-+                    return
-+                start, end, host, report, group_name = self.pending.popleft()
-+            self._receive(report, host, group_name, start.elapsed_time(end) / 1000)
-+
-+    def _receive(self, report, gathered, group_name, elapsed):
-+        self.publish_seconds = elapsed
-+        write_event(
-+            self.log_dir,
-+            f"stage-{self.stage}-monitor",
-+            event="published",
-+            transport="nccl",
-+            operation="all_gather",
-+            group=group_name,
-+            **report,
-+        )
-+        if self.stage != 0:
-+            return
-+        for frame in gathered:
-+            incoming = unpack_report(frame)
-+            stage = incoming["stage"]
-+            with self.lock:
-+                self.reports[stage] = {
-+                    "metrics": incoming,
-+                    "received_time": time.time(),
-+                    "received_monotonic": time.monotonic(),
-+                }
-+                self.counts[stage] += 1
-+            if stage != 0:
-+                write_event(
-+                    self.log_dir,
-+                    "master-received",
-+                    event="received",
-+                    master_stage=0,
-+                    master_pid=os.getpid(),
-+                    from_stage=stage,
-+                    from_pid=incoming["pid"],
-+                    sequence=incoming["sequence"],
-+                    transport="nccl",
-+                    operation="all_gather",
-+                    group=group_name,
-+                    metrics=incoming,
-+                )
-+
-+    def snapshot(self):
-+        if self.stage != 0:
-+            return None
-+        now = time.monotonic()
-+        workers = []
-+        with self.lock:
-+            reports = list(self.reports.items())
-+            counts = dict(self.counts)
-+        for stage, report in sorted(reports):
-+            age = max(0, now - report["received_monotonic"])
-+            workers.append(
-+                {
-+                    "stage": stage,
-+                    "metrics": dict(report["metrics"]),
-+                    "received_time": report["received_time"],
-+                    "via": "nccl",
-+                    "age_seconds": age,
-+                    "fresh": age <= 3 * self.interval,
-+                }
-+            )
-+        return {
-+            "master_stage": 0,
-+            "master_pid": os.getpid(),
-+            "master_host": socket.gethostname(),
-+            "transport": "nccl",
-+            "interval_seconds": self.interval,
-+            "reports_received": counts,
-+            "workers": workers,
-+            "decision_mode": "manual",
-+            "publish_seconds": getattr(self, "publish_seconds", None),
-+            "publish_bytes": FRAME_BYTES * 2,
-+        }
 +
 +    def stop(self):
 +        self.stop_event.set()
@@ -6372,16 +6679,17 @@ index 0000000000000000000000000000000000000000..208f01a7cb5ee04c88d276fec2082cd4
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 diff --git a/vllm/entrypoints/serve/dev/molink/api_router.py b/vllm/entrypoints/serve/dev/molink/api_router.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a51a105db1c386397abd7e09cf316503711f03ce
+index 0000000000000000000000000000000000000000..f465d4712ea576ca9e322b3b767c25a74bd3743a
 --- /dev/null
 +++ b/vllm/entrypoints/serve/dev/molink/api_router.py
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,267 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
 +import asyncio
 +import hashlib
 +import json
++import math
 +import os
 +from contextlib import asynccontextmanager
 +from pathlib import Path
@@ -6515,9 +6823,12 @@ index 0000000000000000000000000000000000000000..a51a105db1c386397abd7e09cf316503
 +def attach_router(app: FastAPI):
 +    if envs.VLLM_PP_RECONFIGURE_ENABLED:
 +        app.include_router(router)
-+        if profile := os.environ.get("VLLM_PP_ADAPTIVE_PROFILE"):
++        profile = envs.VLLM_PP_ADAPTIVE_PROFILE
++        mode = envs.VLLM_PP_ADAPTIVE_MODE or ("full" if profile else "")
++        if mode:
 +            from vllm.distributed.pp_reconfigure.adaptive.optimizer import (
 +                OptimizerConfig,
++                partition_boundaries,
 +            )
 +            from vllm.distributed.pp_reconfigure.adaptive.runtime import (
 +                AdaptiveScheduler,
@@ -6528,49 +6839,92 @@ index 0000000000000000000000000000000000000000..a51a105db1c386397abd7e09cf316503
 +                    app.state.engine_client, envs.VLLM_PP_RECONFIGURE_LOG_DIR
 +                )
 +                app.state.molink_controller = control
++                params = json.loads(envs.VLLM_PP_ADAPTIVE_CONFIG)
++                params.setdefault("stack_size", envs.VLLM_PP_RECONFIGURE_STACK_SIZE)
++                params["mode"] = mode
++                config = OptimizerConfig(**params)
++                model_config = app.state.vllm_config.model_config
++                hf_config = model_config.hf_text_config
++                boundaries = partition_boundaries(
++                    hf_config.num_hidden_layers, config.stack_size
++                )
++                if config.stack_size != envs.VLLM_PP_RECONFIGURE_STACK_SIZE:
++                    raise ValueError("adaptive and runtime stack sizes must match")
++                monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
++                predictive = config.auto_schedule and mode not in (
++                    "static",
++                    "oracle-replay",
++                )
++                if predictive and (not profile or not monitored):
++                    raise ValueError(
++                        "predictive scheduling requires a profile and monitoring"
++                    )
++                replay = []
++                if mode == "oracle-replay":
++                    replay_path = envs.VLLM_PP_ADAPTIVE_REPLAY
++                    if not replay_path:
++                        raise ValueError(
++                            "oracle replay requires VLLM_PP_ADAPTIVE_REPLAY"
++                        )
++                    plan = json.loads(Path(replay_path).read_text())
++                    previous = 0
++                    for item in plan:
++                        at, boundary = item["at_seconds"], item["boundary"]
++                        if (
++                            not math.isfinite(at)
++                            or at < previous
++                            or type(boundary) is not int
++                            or boundary not in boundaries
++                        ):
++                            raise ValueError(
++                                "invalid or out-of-order oracle replay entry"
++                            )
++                        replay.append((at, boundary))
++                        previous = at
 +                scheduler = AdaptiveScheduler(
 +                    control,
 +                    profile,
-+                    os.environ.get("VLLM_PP_ADAPTIVE_LOG_DIR", "runtime/adaptive"),
-+                    OptimizerConfig(
-+                        **{
-+                            "stack_size": envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
-+                            **json.loads(
-+                                os.environ.get("VLLM_PP_ADAPTIVE_CONFIG", "{}")
-+                            ),
-+                        }
-+                    ),
-+                    interval=float(os.environ.get("VLLM_PP_ADAPTIVE_INTERVAL", "5")),
++                    envs.VLLM_PP_ADAPTIVE_LOG_DIR,
++                    config,
++                    interval=envs.VLLM_PP_ADAPTIVE_INTERVAL,
++                    replay=replay,
++                    monitor=monitored,
 +                )
 +                conditions = scheduler.model.conditions
-+                if (
-+                    conditions.get("stack_size") != envs.VLLM_PP_RECONFIGURE_STACK_SIZE
-+                    or scheduler.optimizer.config.stack_size
-+                    != envs.VLLM_PP_RECONFIGURE_STACK_SIZE
-+                ):
-+                    raise ValueError("adaptive profile layer stacking does not match")
-+                config_file = (
-+                    Path(app.state.vllm_config.model_config.model) / "config.json"
++                if profile:
++                    if conditions.get("stack_size") != config.stack_size:
++                        raise ValueError(
++                            "adaptive profile layer stacking does not match"
++                        )
++                    config_file = Path(model_config.model) / "config.json"
++                    if (
++                        conditions.get("config_sha256")
++                        != hashlib.sha256(config_file.read_bytes()).hexdigest()
++                    ):
++                        raise ValueError(
++                            "adaptive profile model configuration does not match"
++                        )
++                    if conditions.get("dtype") != str(model_config.dtype).removeprefix(
++                        "torch."
++                    ):
++                        raise ValueError("adaptive profile dtype does not match")
++                    if (
++                        invariant := conditions.get("batch_invariant")
++                    ) is not None and invariant != envs.VLLM_BATCH_INVARIANT:
++                        raise ValueError(
++                            "adaptive profile batch invariance does not match"
++                        )
++                conditions.setdefault("total_layers", hf_config.num_hidden_layers)
++                conditions.setdefault(
++                    "activation_bytes_per_token",
++                    hf_config.hidden_size * model_config.dtype.itemsize,
 +                )
-+                if (
-+                    conditions.get("config_sha256")
-+                    != hashlib.sha256(config_file.read_bytes()).hexdigest()
-+                ):
-+                    raise ValueError(
-+                        "adaptive profile model configuration does not match"
-+                    )
-+                if conditions.get("dtype") != str(
-+                    app.state.vllm_config.model_config.dtype
-+                ).removeprefix("torch."):
-+                    raise ValueError("adaptive profile dtype does not match")
-+                if "VLLM_PP_ADAPTIVE_ALPHA" in os.environ:
++                if alpha := envs.VLLM_PP_ADAPTIVE_ALPHA:
 +                    from vllm.distributed.pp_reconfigure.adaptive.model import (
 +                        PerformanceModel,
 +                    )
 +
-+                    scheduler.model.alpha = PerformanceModel(
-+                        float(os.environ["VLLM_PP_ADAPTIVE_ALPHA"])
-+                    ).alpha
++                    scheduler.model.alpha = PerformanceModel(float(alpha)).alpha
 +                app.state.molink_adaptive = scheduler
 +                scheduler.start()
 +
@@ -6597,10 +6951,10 @@ index 0000000000000000000000000000000000000000..a51a105db1c386397abd7e09cf316503
 +    scheduler = getattr(request.app.state, "molink_adaptive", None)
 +    return scheduler.status() if scheduler else {"running": False}
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 786864b9124d367bec0781662078e2c8087f4d9a..6cae870222f78fbb96c2d13c1794224bf1527269 100755
+index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b71b6fcdb 100755
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -48,6 +48,15 @@ if TYPE_CHECKING:
+@@ -48,6 +48,23 @@ if TYPE_CHECKING:
      VLLM_TRACE_FUNCTION: int = 0
      VLLM_USE_FLASHINFER_SAMPLER: bool = True
      VLLM_PP_LAYER_PARTITION: str | None = None
@@ -6613,10 +6967,18 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..6cae870222f78fbb96c2d13c1794224b
 +    VLLM_PP_RECONFIGURE_DEFER_CLEANUP: bool = True
 +    VLLM_PP_RECONFIGURE_KV_TRANSPORT: str = "nixl"
 +    VLLM_PP_RECONFIGURE_LOG_DIR: str = "pp_reconfigure_logs"
++    VLLM_PP_ADAPTIVE_PROFILE: str | None = None
++    VLLM_PP_ADAPTIVE_MODE: str | None = None
++    VLLM_PP_ADAPTIVE_REPLAY: str | None = None
++    VLLM_PP_ADAPTIVE_LOG_DIR: str = "runtime/adaptive"
++    VLLM_PP_ADAPTIVE_CONFIG: str = "{}"
++    VLLM_PP_ADAPTIVE_INTERVAL: float = 5
++    VLLM_PP_ADAPTIVE_WINDOW: float = 15
++    VLLM_PP_ADAPTIVE_ALPHA: str | None = None
      VLLM_CPU_KVCACHE_SPACE: int | None = 0
      VLLM_CPU_OMP_THREADS_BIND: str = "auto"
      VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
-@@ -860,6 +869,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -860,6 +877,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
      ),
      # Pipeline stage partition strategy
      "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
@@ -6647,9 +7009,38 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..6cae870222f78fbb96c2d13c1794224b
 +    "VLLM_PP_RECONFIGURE_LOG_DIR": lambda: os.getenv(
 +        "VLLM_PP_RECONFIGURE_LOG_DIR", "pp_reconfigure_logs"
 +    ),
++    "VLLM_PP_ADAPTIVE_PROFILE": lambda: os.getenv("VLLM_PP_ADAPTIVE_PROFILE"),
++    "VLLM_PP_ADAPTIVE_MODE": lambda: os.getenv("VLLM_PP_ADAPTIVE_MODE"),
++    "VLLM_PP_ADAPTIVE_REPLAY": lambda: os.getenv("VLLM_PP_ADAPTIVE_REPLAY"),
++    "VLLM_PP_ADAPTIVE_LOG_DIR": lambda: os.getenv(
++        "VLLM_PP_ADAPTIVE_LOG_DIR", "runtime/adaptive"
++    ),
++    "VLLM_PP_ADAPTIVE_CONFIG": lambda: os.getenv("VLLM_PP_ADAPTIVE_CONFIG", "{}"),
++    "VLLM_PP_ADAPTIVE_INTERVAL": lambda: float(
++        os.getenv("VLLM_PP_ADAPTIVE_INTERVAL", "5")
++    ),
++    "VLLM_PP_ADAPTIVE_WINDOW": lambda: float(
++        os.getenv("VLLM_PP_ADAPTIVE_WINDOW", "15")
++    ),
++    "VLLM_PP_ADAPTIVE_ALPHA": lambda: os.getenv("VLLM_PP_ADAPTIVE_ALPHA"),
      # (CPU backend only) CPU key-value cache space.
      # default is None and will be set as 4 GB
      "VLLM_CPU_KVCACHE_SPACE": lambda: (
+@@ -2273,6 +2331,14 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_CONFIG_ROOT",
+         "LD_LIBRARY_PATH",
+         "VLLM_SERVER_DEV_MODE",
++        "VLLM_PP_ADAPTIVE_PROFILE",
++        "VLLM_PP_ADAPTIVE_MODE",
++        "VLLM_PP_ADAPTIVE_REPLAY",
++        "VLLM_PP_ADAPTIVE_LOG_DIR",
++        "VLLM_PP_ADAPTIVE_CONFIG",
++        "VLLM_PP_ADAPTIVE_INTERVAL",
++        "VLLM_PP_ADAPTIVE_WINDOW",
++        "VLLM_PP_ADAPTIVE_ALPHA",
+         "VLLM_DP_MASTER_IP",
+         "VLLM_DP_MASTER_PORT",
+         "VLLM_NIXL_SIDE_CHANNEL_HOST",
 diff --git a/vllm/model_executor/layers/fused_moe/configs/E=128,N=384,device_name=NVIDIA_GeForce_RTX_3090.json b/vllm/model_executor/layers/fused_moe/configs/E=128,N=384,device_name=NVIDIA_GeForce_RTX_3090.json
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea041941a294a080da24752616989b8c54248456
@@ -7221,7 +7612,7 @@ index 7572aac8f1392fa3c972f1e74c1563247a26949f..1a085b803e388aaf52a6b261ab70cf62
  
  
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
-index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..aec7cb23de1684573e8f586ee576c5a2501efb0e 100644
+index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..b08af4c9f48a90289407e467f351c5637b5301a8 100644
 --- a/vllm/v1/core/sched/output.py
 +++ b/vllm/v1/core/sched/output.py
 @@ -287,6 +287,7 @@ class SchedulerOutput:
@@ -7232,7 +7623,7 @@ index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..aec7cb23de1684573e8f586ee576c5a2
  
      # Scheduler-local; always None by the time this reaches a worker.
      kv_connector_block_state: KVConnectorBlockState | None = None
-@@ -294,6 +295,18 @@ class SchedulerOutput:
+@@ -294,6 +295,20 @@ class SchedulerOutput:
      # Dynamic speculative decoding: optimal K chosen by scheduler.
      # Number of spec tokens to schedule for the next step.
      num_spec_tokens_to_schedule: int = 0
@@ -7248,11 +7639,13 @@ index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..aec7cb23de1684573e8f586ee576c5a2
 +    # model.
 +    het_t_sched: float = 0.0
 +    het_rows: int = 0
++    # Prefill and decode tokens, summed context, dispatch time, active KV blocks.
++    molink_workload: tuple[int, int, int, float, int] | None = None
  
      @classmethod
      def make_empty(cls) -> "SchedulerOutput":
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb7967cf81 100644
+index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f89a2089f3 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -1,12 +1,16 @@
@@ -7272,7 +7665,21 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
  from vllm.compilation.cuda_graph import CUDAGraphStat
  from vllm.config import KVEventsConfig, VllmConfig
  from vllm.distributed.ec_transfer.ec_connector.base import (
-@@ -123,6 +127,115 @@ class Scheduler(SchedulerInterface):
+@@ -93,6 +97,13 @@ class Scheduler(SchedulerInterface):
+         self.kv_events_config = vllm_config.kv_events_config
+         self.parallel_config = vllm_config.parallel_config
+         self.log_stats = log_stats
++        self._molink_workload = (
++            os.environ.get(
++                "HETVLLM_RESOURCE_MONITOR",
++                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
++            )
++            == "1"
++        )
+         self.observability_config = vllm_config.observability_config
+         self.spec_decode_metrics_level = (
+             self.observability_config.per_request_spec_decode_metrics
+@@ -123,6 +134,115 @@ class Scheduler(SchedulerInterface):
              if self.scheduler_config.max_num_scheduled_tokens is not None
              else self.scheduler_config.max_num_batched_tokens
          )
@@ -7388,7 +7795,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          self.max_model_len = vllm_config.model_config.max_model_len
          self.enable_kv_cache_events = (
              self.kv_events_config is not None
-@@ -377,6 +490,9 @@ class Scheduler(SchedulerInterface):
+@@ -377,6 +497,9 @@ class Scheduler(SchedulerInterface):
              # schedule() frees the blocks (async scheduling race).
              self._re_block_ids: dict[str, list[int]] = {}
  
@@ -7398,7 +7805,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          self._pause_state: PauseState = PauseState.UNPAUSED
  
          # In-flight requests still prefilling (prefill chunks + in-progress
-@@ -499,6 +615,15 @@ class Scheduler(SchedulerInterface):
+@@ -499,6 +622,15 @@ class Scheduler(SchedulerInterface):
          return max(num_new_tokens, 0)
  
      def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -7414,7 +7821,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          self.current_step += 1
          # NOTE(woosuk) on the scheduling algorithm:
          # There's no "decoding phase" nor "prefill phase" in the scheduler.
-@@ -522,6 +647,143 @@ class Scheduler(SchedulerInterface):
+@@ -522,6 +654,143 @@ class Scheduler(SchedulerInterface):
          spec = self.vllm_config.speculative_config
          draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
          input_budget = self.scheduler_config.max_num_batched_tokens
@@ -7558,7 +7965,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          if self._pause_state == PauseState.PAUSED_ALL:
              # Do not schedule any requests when paused.
              token_budget = 0
-@@ -607,6 +869,32 @@ class Scheduler(SchedulerInterface):
+@@ -607,6 +876,32 @@ class Scheduler(SchedulerInterface):
                  num_new_tokens = self._mamba_block_aligned_split(
                      request, num_new_tokens
                  )
@@ -7591,7 +7998,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
  
              # Schedule encoder inputs.
              encoder_inputs_to_schedule = None
-@@ -726,6 +1014,8 @@ class Scheduler(SchedulerInterface):
+@@ -726,6 +1021,8 @@ class Scheduler(SchedulerInterface):
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
              input_budget -= num_new_tokens + draft_slots
@@ -7600,7 +8007,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
              req_index += 1
  
              # Speculative decode related.
-@@ -772,7 +1062,16 @@ class Scheduler(SchedulerInterface):
+@@ -772,7 +1069,16 @@ class Scheduler(SchedulerInterface):
              assert len(scheduled_loras) <= self.lora_config.max_loras
  
          # Next, schedule the WAITING requests.
@@ -7618,7 +8025,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
              step_skipped_waiting = create_request_queue(self.policy)
  
              while (self.waiting or self.skipped_waiting) and token_budget > 0:
-@@ -788,6 +1087,31 @@ class Scheduler(SchedulerInterface):
+@@ -788,6 +1094,31 @@ class Scheduler(SchedulerInterface):
                  assert request_queue is not None
  
                  request = request_queue.peek_request()
@@ -7650,7 +8057,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
                  request_id = request.request_id
  
                  # try to promote blocked statuses while traversing skipped queue.
-@@ -997,6 +1321,12 @@ class Scheduler(SchedulerInterface):
+@@ -997,6 +1328,12 @@ class Scheduler(SchedulerInterface):
  
                      num_new_tokens = min(num_new_tokens, request_token_budget)
                      assert num_new_tokens > 0
@@ -7663,7 +8070,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
  
                      # Apply Mamba alignment before encoder caps.
                      if self.need_mamba_block_aligned_split:
-@@ -1179,6 +1509,8 @@ class Scheduler(SchedulerInterface):
+@@ -1179,6 +1516,8 @@ class Scheduler(SchedulerInterface):
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
                  input_budget -= num_new_tokens + draft_slots
@@ -7672,7 +8079,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  if pad_spec_decode:
-@@ -1351,9 +1683,20 @@ class Scheduler(SchedulerInterface):
+@@ -1351,9 +1690,20 @@ class Scheduler(SchedulerInterface):
              new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
              has_sync_kv_loads=has_sync_kv_loads,
              kv_cache_block_copies=pending_kv_cache_block_copies,
@@ -7693,8 +8100,26 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          )
  
          # NOTE(Kuntai): this function is designed for multiple purposes:
-@@ -1381,8 +1724,135 @@ class Scheduler(SchedulerInterface):
+@@ -1379,10 +1729,153 @@ class Scheduler(SchedulerInterface):
+         if self.defer_block_free and total_num_scheduled_tokens > 0:
+             self.sched_step_seq += 1
  
++        if self._molink_workload and total_num_scheduled_tokens:
++            prefill = context = 0
++            for req_id, count in num_scheduled_tokens.items():
++                request = self.requests[req_id]
++                start = request.num_computed_tokens
++                prefill += min(count, max(0, request.num_prompt_tokens - start))
++                context += start + count
++            pool = self.kv_cache_manager.block_pool
++            scheduler_output.molink_workload = (
++                prefill,
++                total_num_scheduled_tokens - prefill,
++                context,
++                time.monotonic(),
++                pool.num_gpu_blocks - 1 - pool.get_num_free_blocks(),
++            )
++
          with record_function_or_nullcontext("schedule: update_after_schedule"):
              self._update_after_schedule(scheduler_output)
 +
@@ -7829,7 +8254,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
      def _build_kv_connector_meta(
          self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
      ) -> KVConnectorMetadata:
-@@ -1578,7 +2048,11 @@ class Scheduler(SchedulerInterface):
+@@ -1578,7 +2071,11 @@ class Scheduler(SchedulerInterface):
                  resumed_req_ids.add(req_id)
              if not self.use_v2_model_runner:  # noqa: SIM102
                  if req_id not in self.prev_step_scheduled_req_ids:
@@ -7842,7 +8267,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
              new_block_ids.append(
                  req_to_new_blocks[req_id].get_block_ids(allow_none=True)
              )
-@@ -1804,6 +2278,14 @@ class Scheduler(SchedulerInterface):
+@@ -1804,6 +2301,14 @@ class Scheduler(SchedulerInterface):
          scheduler_output: SchedulerOutput,
          model_runner_output: ModelRunnerOutput,
      ) -> dict[int, EngineCoreOutputs]:
@@ -7857,7 +8282,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..cc9f2dec973e424c14a6bc73540616bb
          sampled_token_ids = model_runner_output.sampled_token_ids
          logprobs = model_runner_output.logprobs
          prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
-@@ -1957,6 +2439,9 @@ class Scheduler(SchedulerInterface):
+@@ -1957,6 +2462,9 @@ class Scheduler(SchedulerInterface):
                  new_token_ids, stopped = self._update_request_with_output(
                      request, new_token_ids, is_stale=output_is_stale
                  )
@@ -7880,7 +8305,7 @@ index 5ae9ee0cac83d5c1431b3fa83b44a524d3fa99a9..d070fa489c1d55578ebde408ba2fafca
  
  class EngineCoreOutputs(
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc06e24bac 100644
+index c734e67229c128655c221974a400133ec2e5c0f9..b7d3962fc3c7e6e3ba85952a1a9357568056ebad 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1,6 +1,7 @@
@@ -7911,12 +8336,15 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
  
          self.is_ec_consumer = (
              vllm_config.ec_transfer_config is None
-@@ -240,6 +254,21 @@ class EngineCore:
+@@ -240,6 +254,27 @@ class EngineCore:
          self.aborts_queue = queue.Queue[list[str]]()
  
          self._idle_state_callbacks: list[Callable] = []
 +        self._molink_resource_interval = 0.0
 +        self._molink_resource_next = 0.0
++        self._molink_resource_future = None
++        self._molink_workers = ()
++        self._molink_window = None
 +        if (
 +            os.environ.get(
 +                "HETVLLM_RESOURCE_MONITOR",
@@ -7924,16 +8352,35 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
 +            )
 +            == "1"
 +        ):
-+            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "1"))
++            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
 +            if not math.isfinite(interval) or interval <= 0:
 +                raise ValueError(
 +                    "resource monitor interval must be finite and positive"
 +                )
 +            self._molink_resource_interval = interval
++            from vllm.distributed.pp_reconfigure.adaptive.runtime import SchedulerWindow
++
++            self._molink_window = SchedulerWindow(envs.VLLM_PP_ADAPTIVE_WINDOW)
  
          # Mark the startup heap as static so that it's ignored by GC.
          # Reduces pause times of oldest generation collections.
-@@ -981,6 +1010,192 @@ class EngineCore:
+@@ -622,6 +657,7 @@ class EngineCore:
+         engine_core_outputs = self.scheduler.update_from_output(
+             scheduler_output, model_output
+         )
++        self._molink_record_workload(scheduler_output, engine_core_outputs)
+         self._attach_iteration_details(engine_core_outputs, iteration_details)
+ 
+         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+@@ -724,6 +760,7 @@ class EngineCore:
+         engine_core_outputs = self.scheduler.update_from_output(
+             scheduler_output, model_output
+         )
++        self._molink_record_workload(scheduler_output, engine_core_outputs)
+         self._attach_iteration_details(engine_core_outputs, iteration_details)
+ 
+         # NOTE(nick): We can either handle the deferred tasks here or save
+@@ -981,6 +1018,252 @@ class EngineCore:
      def set_weight_version(self, weight_version: str) -> None:
          self._weight_version = weight_version
  
@@ -8010,43 +8457,103 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
 +        }
 +        if include_workers:
 +            state["workers"] = self.collective_rpc("molink_monitor")
-+            for worker in state["workers"]:
-+                from vllm.distributed.pp_reconfigure.monitor import memory_metrics
-+
-+                worker.update(
-+                    memory_metrics(
-+                        worker["torch_allocated_bytes"],
-+                        worker["torch_reserved_bytes"],
-+                        worker["kv_capacity_bytes"],
-+                        worker["kv_capacity_bytes"]
-+                        * max(0, state["used_blocks"] - 1)
-+                        // state["num_blocks"],
-+                        worker["total_memory_bytes"],
-+                    )
-+                )
++            state["workers"] = [
++                self._molink_worker_kv(worker, max(0, state["used_blocks"] - 1))
++                for worker in state["workers"]
++            ]
 +        return state
 +
-+    def molink_resource_state(self) -> dict:
-+        from vllm.v1.core.sched.scheduler import Scheduler
++    @staticmethod
++    def _molink_worker_kv(worker, used):
++        from vllm.distributed.pp_reconfigure.monitor import memory_metrics
 +
-+        reports: list[dict | None] = self.collective_rpc("molink_resource_state")
-+        master = next((r for r in reports if r is not None), None)
-+        if master is None:
-+            raise ValueError("resource monitor has not started")
-+        master["scheduler_kv_cache_usage"] = cast(
-+            Scheduler, self.scheduler
-+        ).kv_cache_manager.usage
-+        master["scheduler_paused"] = self.is_scheduler_paused()
-+        master["waiting_requests"] = self.scheduler.get_request_counts()[1]
-+        master["running_requests"] = len(cast(Scheduler, self.scheduler).running)
-+        return master
++        if "sample_error" in worker:
++            return worker
++        capacity = worker["kv_capacity_bytes"]
++        blocks = worker["num_blocks"]
++        return {
++            **worker,
++            "active_kv_blocks": used,
++            "kv_cache_usage": used / max(1, blocks - 1),
++            "kv_usage_source": "scheduler",
++            **memory_metrics(
++                worker["torch_allocated_bytes"],
++                worker["torch_reserved_bytes"],
++                capacity,
++                capacity * used // blocks,
++                worker["total_memory_bytes"],
++            ),
++        }
++
++    def molink_resource_state(self) -> dict:
++        if self._molink_window is None:
++            from vllm.distributed.pp_reconfigure.errors import (
++                ReconfigurationValidationError,
++            )
++
++            raise ReconfigurationValidationError("resource monitor is disabled")
++        used, capacity, running, waiting = self._molink_resource_counts()
++        return {
++            "transport": "local_worker_rpc",
++            "workers": [
++                {
++                    "stage": w["stage"],
++                    "metrics": self._molink_worker_kv(w, used),
++                    "via": "local_worker_rpc",
++                }
++                for w in self._molink_workers
++            ],
++            "scheduler_kv_cache_usage": used / max(1, capacity - 1),
++            "scheduler_kv_used_blocks": used,
++            "scheduler_num_blocks": capacity,
++            "scheduler_output_tokens": self._molink_window.total_outputs,
++            "scheduler_paused": self.is_scheduler_paused(),
++            "waiting_requests": waiting,
++            "running_requests": running,
++            "window_seconds": self._molink_window.seconds,
++            "workload_bins": self._molink_window.snapshot(),
++        }
++
++    def _molink_resource_counts(self):
++        pool = self.scheduler.kv_cache_manager.block_pool
++        capacity = pool.num_gpu_blocks
++        used = capacity - 1 - pool.get_num_free_blocks()
++        return used, capacity, *self.scheduler.get_request_counts()
++
++    def _molink_record_workload(self, scheduled, outputs):
++        if (workload := scheduled.molink_workload) and self._molink_window is not None:
++            self._molink_window.record(
++                workload,
++                len(scheduled.num_scheduled_tokens),
++                sum(
++                    len(o.new_token_ids)
++                    for client in outputs.values()
++                    for o in client.outputs
++                ),
++                len(scheduled.preempted_req_ids or ()),
++            )
 +
 +    def _molink_maybe_publish_resources(self):
-+        interval = getattr(self, "_molink_resource_interval", 0.0)
-+        if interval and time.monotonic() >= self._molink_resource_next:
-+            # Keep NCCL collectives in the common worker RPC order.
-+            self.collective_rpc("molink_publish_resources")
-+            self._molink_resource_next = time.monotonic() + interval
++        if self._molink_window is None:
++            return
++        idle = not self.has_work()
++        if (pending := self._molink_resource_future) and (pending.done() or idle):
++            self._molink_workers = tuple(w for w in pending.result() if w is not None)
++            self._molink_resource_future = None
++        now = time.monotonic()
++        if now >= self._molink_resource_next:
++            self._molink_window.resources(*self._molink_resource_counts())
++            if self._molink_resource_future is None:
++                pending = self.model_executor.collective_rpc(
++                    "molink_resource_state", non_block=True
++                )
++                if idle:
++                    self._molink_workers = tuple(
++                        w for w in pending.result() if w is not None
++                    )
++                else:
++                    self._molink_resource_future = pending
++            self._molink_resource_next = now + self._molink_resource_interval
 +
 +    def molink_migrate(self, action, boundary=None, log_dir=None):
 +        if action not in (
@@ -8126,7 +8633,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
      def get_weight_version(self) -> str:
          """Return the latest committed weight version."""
          return self._weight_version
-@@ -1411,6 +1626,7 @@ class EngineCoreProc(EngineCore):
+@@ -1411,6 +1694,7 @@ class EngineCoreProc(EngineCore):
      def run_busy_loop(self):
          """Core busy loop of the EngineCore."""
          while self._handle_shutdown():
@@ -8134,7 +8641,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
              # 1) Poll the input queue until there is work to do.
              self._process_input_queue()
              # Publish request counts before and after GPU step to ensure freshness.
-@@ -1439,6 +1655,7 @@ class EngineCoreProc(EngineCore):
+@@ -1439,6 +1723,7 @@ class EngineCoreProc(EngineCore):
  
          waited = False
          while not self.has_work() and self.is_running():
@@ -8142,7 +8649,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
              # Notify callbacks waiting for engine to become idle.
              self._notify_idle_state_callbacks()
              if self.input_queue.empty():
-@@ -1450,7 +1667,15 @@ class EngineCoreProc(EngineCore):
+@@ -1450,7 +1735,15 @@ class EngineCoreProc(EngineCore):
                      waited = True
              block = self.process_input_queue_block
              try:
@@ -8159,7 +8666,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..527291fc12580bd25ece4ed1a12598fc
                  self._handle_client_request(*req)
              except queue.Empty:
                  break
-@@ -1616,6 +1841,12 @@ class EngineCoreProc(EngineCore):
+@@ -1616,6 +1909,12 @@ class EngineCoreProc(EngineCore):
          except Exception as e:
              logger.exception("Invocation of %s method failed", name)
              output.failure_message = f"Call to {name} method failed: {str(e)}"
@@ -8239,7 +8746,7 @@ index 0ee05328c9c54997eb54a34864a02d3b83a89636..4110fbdedaadc3c7a4c792975cfbc6be
  
          # Run model.
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b0a8fb547 100644
+index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..d252f8fd47d9f8dabeacc4d8b0d9ffee84028c5f 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
 @@ -3,13 +3,15 @@
@@ -8361,13 +8868,14 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
  
          # Resolved lazily on first sleep/wake; persists worker-process state.
          self._sleep_mode_backend: SleepModeBackend | None = None
-@@ -346,6 +409,22 @@ class Worker(WorkerBase):
+@@ -346,6 +409,24 @@ class Worker(WorkerBase):
  
      @instrument(span_name="Init device")
      def init_device(self):
 +        if envs.VLLM_PP_RECONFIGURE_ONLINE and (
 +            not self.use_v2_model_runner
 +            or not self.model_config.enforce_eager
++            or not envs.VLLM_BATCH_INVARIANT
 +            or self.vllm_config.attention_config.backend is None
 +            or self.vllm_config.attention_config.backend.name != "TRITON_ATTN"
 +            or os.environ.get("HETVLLM_PP_LINK", "0") != "0"
@@ -8379,12 +8887,13 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
 +            != (2, 1, 1)
 +        ):
 +            raise ValueError(
-+                "Online migration requires eager MRv2, TRITON_ATTN, NCCL PP=2/TP=DP=1"
++                "Online migration requires eager MRv2, batch invariance, "
++                "TRITON_ATTN, and NCCL PP=2/TP=DP=1"
 +            )
          if self.device_config.device_type == "cuda":
              # This env var set by Ray causes exceptions with graph building.
              os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
-@@ -735,6 +814,12 @@ class Worker(WorkerBase):
+@@ -735,6 +816,12 @@ class Worker(WorkerBase):
              ),
          )
  
@@ -8397,7 +8906,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
          if self.model_config.enable_return_routed_experts:
              self.model_runner.init_routed_experts_capturer()
  
-@@ -746,6 +831,36 @@ class Worker(WorkerBase):
+@@ -746,6 +833,35 @@ class Worker(WorkerBase):
          ):
              self.model_runner._init_kv_zero_meta()
  
@@ -8409,10 +8918,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
 +            == "1"
 +        ):
 +            from vllm.distributed.pp_reconfigure.monitor import StageMonitor
-+            from vllm.distributed.pp_reconfigure.resource_monitor import (
-+                DEFAULT_LOG_DIR,
-+                ResourceMonitor,
-+            )
++            from vllm.distributed.pp_reconfigure.resource_monitor import ResourceMonitor
 +
 +            if (
 +                self.parallel_config.pipeline_parallel_size,
@@ -8420,21 +8926,23 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
 +                self.parallel_config.data_parallel_size,
 +            ) != (2, 1, 1):
 +                raise ValueError("resource reporting requires PP=2, TP=1, DP=1")
-+            self._molink_monitor = StageMonitor()
++            self._molink_monitor = StageMonitor(
++                int(os.environ.get("HETVLLM_RESOURCE_TIMING_STRIDE", "8"))
++            )
 +            self._molink_resource_monitor = ResourceMonitor(
 +                get_pp_group().rank_in_group,
 +                self.molink_monitor,
 +                interval=float(
-+                    os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "1")
++                    os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2")
 +                ),
-+                log_dir=os.environ.get("HETVLLM_RESOURCE_MONITOR_LOG", DEFAULT_LOG_DIR),
++                log_dir=os.environ.get("HETVLLM_RESOURCE_MONITOR_LOG"),
 +            )
 +            self._molink_resource_monitor.start()
 +
      @instrument(span_name="Warmup (GPU)")
      def compile_or_warm_up_model(self) -> CompilationTimes:
          warmup_sizes: list[int] = []
-@@ -1099,21 +1214,119 @@ class Worker(WorkerBase):
+@@ -1099,21 +1215,117 @@ class Worker(WorkerBase):
  
      @torch.inference_mode()
      @with_gpu_sync_check
@@ -8458,8 +8966,6 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
      def execute_model(
          self, scheduler_output: "SchedulerOutput"
      ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-+        if monitor := getattr(self, "_molink_monitor", None):
-+            monitor.update_requests(scheduler_output)
          # Wait for the previous step's sends so this forward pass cannot
          # overwrite buffers they are still reading.
 +        _tr = _PP_TRACE_DIR is not None
@@ -8555,7 +9061,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
              self._pp_send_work = []
  
          intermediate_tensors = None
-@@ -1153,6 +1366,17 @@ class Worker(WorkerBase):
+@@ -1153,6 +1365,17 @@ class Worker(WorkerBase):
              }
  
          if forward_pass and not get_pp_group().is_first_rank:
@@ -8573,7 +9079,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
              tensor_dict, comm_handles, comm_postprocess = (
                  get_pp_group().irecv_tensor_dict(
                      all_gather_group=get_tp_group(),
-@@ -1165,20 +1389,104 @@ class Worker(WorkerBase):
+@@ -1165,20 +1388,76 @@ class Worker(WorkerBase):
                  comm_handles=comm_handles,
                  comm_postprocess=comm_postprocess,
              )
@@ -8581,28 +9087,21 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
 +                self._pp_trace_last["recv_post_ms"] = round(
 +                    (time.perf_counter() - _t0) * 1000.0, 3
 +                )
-+
+ 
 +        _t_exec = time.perf_counter() if _tr else 0.0
 +        if _tr and forward_pass:
 +            ev0 = torch.cuda.Event(enable_timing=True)
 +            ev1 = torch.cuda.Event(enable_timing=True)
 +            ev0.record()
 +            self._pp_ev = (ev0, ev1)
-+        _monitor = None
-+        _monitor_events = None
-+        if forward_pass and (
-+            hasattr(self, "_molink_monitor") or envs.VLLM_PP_RECONFIGURE_ENABLED
-+        ):
-+            if not hasattr(self, "_molink_monitor"):
-+                from vllm.distributed.pp_reconfigure.monitor import StageMonitor
- 
-+                self._molink_monitor = StageMonitor()
-+            _monitor = self._molink_monitor
-+            _monitor_events = _monitor.begin()
-+            if self.use_v2_model_runner:
++        monitor = getattr(self, "_molink_monitor", None)
++        events = None
++        if monitor is not None and forward_pass and scheduler_output.molink_workload:
++            events = monitor.begin(scheduler_output, self.use_v2_model_runner)
++            if events is not None and self.use_v2_model_runner:
 +                cast(
 +                    "GPUModelRunnerV2", self.model_runner
-+                )._molink_compute_events = _monitor_events
++                )._molink_compute_events = events
          with self.annotate_profile(scheduler_output):
 +            if live := getattr(self, "_pp_reconfigure", None):
 +                live.begin_compute()
@@ -8611,36 +9110,15 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
              )
 +            if live is not None:
 +                live.end_compute()
-+            if _monitor is not None:
++            if events is not None:
 +                if self.use_v2_model_runner:
 +                    cast(
 +                        "GPUModelRunnerV2", self.model_runner
 +                    )._molink_compute_events = None
-+                _monitor.end(
-+                    _monitor_events,
-+                    scheduler_output.total_num_scheduled_tokens,
-+                    {
-+                        "batch": len(scheduler_output.num_scheduled_tokens),
-+                        "context": max(
-+                            [1]
-+                            + list(
-+                                scheduler_output.scheduled_cached_reqs.num_computed_tokens
-+                            )
-+                            + [
-+                                r.num_computed_tokens + len(r.prompt_token_ids or [])
-+                                for r in scheduler_output.scheduled_new_reqs
-+                            ]
-+                        ),
-+                        "phase": "prefill"
-+                        if scheduler_output.scheduled_new_reqs
-+                        or any(
-+                            n > 1
-+                            for n in scheduler_output.num_scheduled_tokens.values()
-+                        )
-+                        else "decode",
-+                        "layers": self.model_runner.get_model().model.end_layer
-+                        - self.model_runner.get_model().model.start_layer,
-+                    },
++                assert monitor is not None
++                decoder = self.model_runner.get_model().model
++                monitor.end(
++                    events, scheduler_output, decoder.end_layer - decoder.start_layer
 +                )
              if (
                  self.use_v2_model_runner
@@ -8678,7 +9156,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
                  return output
  
          assert isinstance(output, IntermediateTensors)
-@@ -1188,16 +1496,50 @@ class Worker(WorkerBase):
+@@ -1188,16 +1467,50 @@ class Worker(WorkerBase):
              and not get_pp_group().is_last_rank
          )
  
@@ -8733,7 +9211,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
          return None
  
      def take_draft_token_ids(self) -> DraftTokenIds | None:
-@@ -1233,7 +1575,14 @@ class Worker(WorkerBase):
+@@ -1233,7 +1546,14 @@ class Worker(WorkerBase):
                          self.profiler_config,
                          worker_name=trace_name,
                          local_rank=self.local_rank,
@@ -8749,7 +9227,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
                      )
                      logger.debug(
                          "Starting torch profiler with trace name: %s", trace_name
-@@ -1267,6 +1616,28 @@ class Worker(WorkerBase):
+@@ -1267,6 +1587,24 @@ class Worker(WorkerBase):
                      # Recreate it so the next profile_prefix is honored.
                      self.profiler = None
  
@@ -8769,16 +9247,12 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..780128940b01530f6a3842a915727e0b
 +
 +    def molink_resource_state(self):
 +        monitor = getattr(self, "_molink_resource_monitor", None)
-+        return monitor.snapshot() if monitor else None
-+
-+    def molink_publish_resources(self):
-+        monitor = getattr(self, "_molink_resource_monitor", None)
-+        return monitor.publish(get_pp_group(), self.device) if monitor else None
++        return monitor.latest if monitor else None
 +
      def execute_dummy_batch(self) -> None:
          num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
          self.model_runner._dummy_run(num_tokens, uniform_decode=True)
-@@ -1432,6 +1803,8 @@ class Worker(WorkerBase):
+@@ -1432,6 +1770,8 @@ class Worker(WorkerBase):
              self.model_runner.reset_lora_state()
  
      def shutdown(self) -> None:

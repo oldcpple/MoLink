@@ -61,22 +61,27 @@ CUDA_VISIBLE_DEVICES=0,1 .venv/bin/python -m torch.distributed.run --nproc-per-n
   --model /path/to/llama --stack 2 --out runtime/profile
 ```
 
-校准会发送请求并遍历合法切分，结束后恢复初始切分。匹配的完整校准文件默认复用，
-`--force` 重新采样。完成后停止校准服务，重启时设置：
+校准在代表性切分上采集纯 Prefill、纯 Decode、混合批次和双向迁移，结束后恢复初始切分。
+匹配的文件默认复用，`--force` 重新采样。完成后停止校准服务，重启时设置：
 
 ```bash
 export VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"
 export VLLM_PP_ADAPTIVE_INTERVAL=5
-export VLLM_PP_ADAPTIVE_CONFIG='{"horizon":60,"cooldown":30,"min_gain":0.05}'
+export VLLM_PP_ADAPTIVE_CONFIG='{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}'
 CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
   --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128 \
   --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
 
-通过 `GET /molink/adaptive/status` 查看决策状态。模型配置、dtype、stack 和 GPU UUID
-需要匹配；缺少有效采样或预期收益不足时保持切分。迁移异常后自动调度锁止，
-需检查日志并重启。日志和校准数据默认写入 `runtime/`。
-完整参数说明随补丁安装到 `docs/design/pp_reconfiguration.md`。
+通过 `GET /molink/adaptive/status` 查看 15 秒滑窗和最近一次决策；`decision.log`
+记录各候选切分的吞吐、迁移成本、预测净输出 token、回本时间和拒绝原因。
+`VLLM_PP_ADAPTIVE_MODE` 可取 `static`、`compute-only`、`compute-kv`、`cost-aware`、
+`full`、`oracle-replay`。Replay 从 `VLLM_PP_ADAPTIVE_REPLAY` 读取形如
+`[{"at_seconds":20,"boundary":18}]` 的计划，时间相对于调度器启动。
+在 `VLLM_PP_ADAPTIVE_CONFIG` 中分别控制 `auto_schedule`、`migration_enabled`、
+`admission_control` 和 `ewma`。令 `migration_enabled=false` 可记录预测而保持切分。
+`HETVLLM_RESOURCE_MONITOR=0` 关闭监控，`VLLM_PP_RECONFIGURE_ENABLED=0` 关闭扩展。
+详细配置随补丁安装到 `docs/design/pp_reconfiguration.md`。
 
 以下编号章节介绍双机链路优化与历史评测工具；该工具通过 `kit/het.py` 启动 Ray 集群。
 
