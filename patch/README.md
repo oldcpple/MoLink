@@ -4,8 +4,8 @@
   （https://github.com/vllm-project/vllm）。
 - **补丁**：`hetvllm-vllm-v0.29.0.patch`（`git diff --binary`，含运行时代码与回归测试，
   逐文件统计见 `DIFFSTAT.txt`）。
-- **Runtime 来源**：MoLink Runtime 的 `feat/dynamic-pp-window-scheduling` 分支，commit `e6352cbf4781e98d63785f38eeba2b80a8215c3a`。
-  补丁应用后的 Git tree 为 `101306cd8c72d77c11c120a09ca2aca9a77d7d56`。
+- **Runtime 来源**：MoLink Runtime 的 `feat/dynamic-pp-window-scheduling` 分支，commit `c25b9a49a95ac77b8ed178bccac1d4c0372ac5b2`。
+  补丁应用后的 Git tree 为 `9c137fb0c73fff84458c28f77f0922b9029eb366`。
 - 2026-11-15 的基础版本验证见
   [`dynamic-pp-release-0.29.0.json`](../data/validation/dynamic-pp-release-0.29.0.json)。
 - 旧版链路功能的升级验证记录见
@@ -38,7 +38,7 @@ uv pip check --python .venv/bin/python
 
 ## 动态 PP 运行
 
-动态 PP 路径支持本地 Llama、PP2/TP1、BF16、V2 Model Runner、eager 与 Triton Attention。
+动态 PP 调度和标定面向本地 Llama-2-7B、PP2/TP1、BF16、V2 Model Runner、eager 与 Triton Attention。
 包含异构 GPU Profiling、成本模型与切分选择、在线权重/KV 迁移、Layer Stacking、
 非连续 Attention、Dirty Bitmap、增量 Patch、安全 Commit 和 Migration Admission Gate。
 TEE 保留扩展接口。
@@ -46,7 +46,7 @@ TEE 保留扩展接口。
 完成上述安装后，在 vLLM 根目录启动：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
+MOLINK_MODE=manual CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
   --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128 \
   --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
@@ -58,7 +58,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
 .venv/bin/python -m vllm.distributed.pp_reconfigure reconfigure --boundary 18
 ```
 
-自动调度需要先生成与模型和 GPU 匹配的 Profiling 文件；详细参数和校准步骤见补丁内
+自动调度使用与模型、GPU 和 serving 配置匹配的 Schema 2 Profile。各部署模式与标定步骤见补丁内
 `docs/design/pp_reconfiguration.md`，也可直接查看
 [MoLink 运行指南](../docs/REPRODUCE.md#动态-pp单机双-gpu)。
 运行产物默认写入被 Git 忽略的 `runtime/`。

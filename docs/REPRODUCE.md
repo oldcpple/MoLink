@@ -9,11 +9,11 @@
 
 ## 动态 PP：单机双 GPU
 
-先完成第 1 节的基础安装；单机只需安装一次。此路径使用本地 Llama、PP2/TP1、
+先完成第 1 节的基础安装。此路径面向本地 Llama-2-7B，使用 PP2/TP1、
 BF16、V2、eager 和 Triton Attention，在应用补丁后的 vLLM 根目录执行：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
+MOLINK_MODE=manual CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
   --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128 \
   --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
@@ -44,44 +44,63 @@ curl http://127.0.0.1:8000/v1/completions \
 权重和 KV 迁移、Dirty Bitmap、增量 Patch、安全 Commit 由运行时完成。
 Admission Gate 使用有期限的租约控制新请求进入，已运行请求继续执行。
 
+### 对照模式
+
+保持 GPU 顺序、初始切分、模型、请求负载及 serving 参数一致。通过 `MOLINK_MODE` 选择模式。
+
+| 模式 | 行为 |
+| --- | --- |
+| `native` | 原生 vLLM 执行配置 |
+| `native-matched` | 原生 vLLM 路径，匹配 V2、BF16、eager、Triton Attention、Batch Invariant 和采样器 |
+| `molink-static` | MoLink 在线运行时和分层 KV，关闭监控与控制接口 |
+| `observe` | 只读监控。提供 Profile 时计算候选分层与收益 |
+| `manual` | 手动迁移及标定 |
+| `adaptive` | 根据 Profile 和窗口预测自动迁移，也支持 Oracle Replay |
+
 ### Profiling 与自动调度
 
-先在空闲设备上校准通信，GPU 顺序和 NCCL 环境应与服务一致：
+可先在空闲设备上标定单机 NCCL，保持 GPU 顺序和 NCCL 环境与服务一致。
 
 ```bash
 mkdir -p runtime/profile
-CUDA_VISIBLE_DEVICES=0,1 .venv/bin/python -m torch.distributed.run --nproc-per-node 2 \
+VLLM_BATCH_INVARIANT=1 CUDA_VISIBLE_DEVICES=0,1 \
+  .venv/bin/python -m torch.distributed.run --nproc-per-node 2 \
   -m vllm.distributed.pp_reconfigure.network_profile --output runtime/profile/network.json
 ```
 
-然后按上述命令启动专用校准服务，运行：
+用 Manual 模式启动专用标定服务，建议设置
+`HETVLLM_RESOURCE_TIMING_STRIDE=1` 和 `HETVLLM_RESOURCE_MONITOR_INTERVAL=0.5`。
+默认计划需要至少 `--max-num-seqs 12`、`--max-model-len 1088` 及足够的 KV 容量。
+可用 `--config /path/to/plan.json` 提供代表性的 Batch Size、Context Length、
+Prefill/Decode 组成、样本数及候选分界。上面的手动冒烟配置需要搭配自定义小计划。
 
 ```bash
 .venv/bin/python -m vllm.distributed.pp_reconfigure.profile \
   --model /path/to/llama --stack 2 --out runtime/profile
 ```
 
-校准在代表性切分上采集纯 Prefill、纯 Decode、混合批次和双向迁移，结束后恢复初始切分。
-匹配的文件默认复用，`--force` 重新采样。完成后停止校准服务，重启时设置：
+标定在代表分界分别采集纯 Prefill、纯 Decode、Mixed Batch、不同 KV 压力及迁移分项，
+结束后恢复初始切分。Schema 2 校验模型权重、GPU 和运行环境以及 serving 配置。
+匹配的文件可复用，`--force` 重采。升级前的 Profile 需重新标定。
+
+停止标定服务后，使用相同的模型、初始切分和 serving 参数，设置以下环境变量再启动。
 
 ```bash
+export MOLINK_MODE=adaptive
 export VLLM_PP_ADAPTIVE_PROFILE="$PWD/runtime/profile/profile.json"
 export VLLM_PP_ADAPTIVE_INTERVAL=5
 export VLLM_PP_ADAPTIVE_CONFIG='{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}'
-CUDA_VISIBLE_DEVICES=0,1 bash scripts/serve.sh /path/to/llama \
-  --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 128 \
-  --num-gpu-blocks-override 128 --gpu-memory-utilization 0.8
 ```
 
-通过 `GET /molink/adaptive/status` 查看 15 秒滑窗和最近一次决策；`decision.log`
-记录各候选切分的吞吐、迁移成本、预测净输出 token、回本时间和拒绝原因。
+`GET /molink/adaptive/status` 提供窗口及最近一次决策。`decision.log`
+记录 Bucket 负载、实测输出误差、候选分层、有效批次、Preemption 预测、
+迁移分项、净输出 token、回本时间及拒绝原因。
 `VLLM_PP_ADAPTIVE_MODE` 可取 `static`、`compute-only`、`compute-kv`、`cost-aware`、
 `full`、`oracle-replay`。Replay 从 `VLLM_PP_ADAPTIVE_REPLAY` 读取形如
 `[{"at_seconds":20,"boundary":18}]` 的计划，时间相对于调度器启动。
 在 `VLLM_PP_ADAPTIVE_CONFIG` 中分别控制 `auto_schedule`、`migration_enabled`、
-`admission_control` 和 `ewma`。令 `migration_enabled=false` 可记录预测而保持切分。
-`HETVLLM_RESOURCE_MONITOR=0` 关闭监控，`VLLM_PP_RECONFIGURE_ENABLED=0` 关闭扩展。
-详细配置随补丁安装到 `docs/design/pp_reconfiguration.md`。
+`admission_control` 和 `ewma`。完整配置及标定计划示例随补丁安装到
+`docs/design/pp_reconfiguration.md`。
 
 以下编号章节介绍双机链路优化与历史评测工具；该工具通过 `kit/het.py` 启动 Ray 集群。
 
