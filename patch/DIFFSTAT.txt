@@ -30,7 +30,7 @@
  vllm/distributed/pp_reconfigure/communication.py                | 240 +++++++
  vllm/distributed/pp_reconfigure/control.py                      | 502 +++++++++++++++
  vllm/distributed/pp_reconfigure/errors.py                       |   7 +
- vllm/distributed/pp_reconfigure/live.py                         | 839 ++++++++++++++++++++++++
+ vllm/distributed/pp_reconfigure/live.py                         | 786 +++++++++++++++++++++++
  vllm/distributed/pp_reconfigure/monitor.py                      | 304 +++++++++
  vllm/distributed/pp_reconfigure/network_profile.py              |  80 +++
  vllm/distributed/pp_reconfigure/patching.py                     | 165 +++++
@@ -39,7 +39,7 @@
  vllm/distributed/pp_reconfigure/resource_monitor.py             |  68 ++
  vllm/distributed/pp_reconfigure/transport.py                    | 125 ++++
  vllm/distributed/pp_reconfigure/weights.py                      | 173 +++++
- vllm/distributed/pp_reconfigure/worker.py                       | 477 ++++++++++++++
+ vllm/distributed/pp_reconfigure/worker.py                       | 483 ++++++++++++++
  vllm/entrypoints/launchers/api_server/routers.py                |  13 +-
  vllm/entrypoints/openai/completion/serving.py                   |  16 +
  vllm/entrypoints/serve/__init__.py                              |   4 +
@@ -62,4 +62,4 @@
  vllm/v1/worker/gpu/model_runner.py                              |   6 +
  vllm/v1/worker/gpu_worker.py                                    | 380 ++++++++++-
  vllm/v1/worker/utils.py                                         |  19 +
- 64 files changed, 11290 insertions(+), 57 deletions(-)
+ 64 files changed, 11243 insertions(+), 57 deletions(-)

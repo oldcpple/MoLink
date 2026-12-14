@@ -6606,10 +6606,10 @@ index 0000000000000000000000000000000000000000..d2c8df5ccd935c077dfe2220fb7d835e
 +    pass
 diff --git a/vllm/distributed/pp_reconfigure/live.py b/vllm/distributed/pp_reconfigure/live.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d4f599267
+index 0000000000000000000000000000000000000000..7a829e386d1eefe5da48e8d321ec8c1fe7268293
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/live.py
-@@ -0,0 +1,839 @@
+@@ -0,0 +1,786 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Worker primitives for online layer migration and recovery."""
@@ -6623,7 +6623,6 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +import torch
 +
 +import vllm.envs as envs
-+from vllm.config import set_current_vllm_config
 +from vllm.distributed.parallel_state import get_pp_group
 +from vllm.distributed.pp_reconfigure.cache import (
 +    StackedKVCache,
@@ -6641,14 +6640,7 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +    PatchLifecycle,
 +    copy_slots,
 +)
-+from vllm.distributed.pp_reconfigure.worker import (
-+    LayerMigration,
-+    Prepared,
-+    _layer_index,
-+)
-+from vllm.model_executor.models.llama import LlamaDecoderLayer
-+from vllm.utils.torch_utils import set_default_torch_dtype
-+from vllm.v1.kv_cache_interface import KVCacheGroupSpec
++from vllm.distributed.pp_reconfigure.worker import LayerMigration
 +
 +MIGRATION_CHUNK_BYTES = 64 << 20
 +
@@ -6694,12 +6686,9 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +            f"model.layers.{i}.self_attn.attn"
 +            for i in range(result["start_layer"], result["end_layer"])
 +        }
-+        exemplar = self.model.layers[self.model.start_layer]
-+        weight_bytes = sum(
-+            t.numel() * t.element_size() for t in exemplar.state_dict().values()
-+        )
++        weight_bytes = self._layer_weight_bytes()
 +        incoming_weights = len(target - existing) * weight_bytes
-+        stats = torch.cuda.memory_stats(self.worker.device)
++        stats = torch.accelerator.memory_stats(self.worker.device)
 +        allocated = sum(pool.allocated_bytes for pool in pools)
 +        logical = sum(pool.logical_bytes for pool in pools)
 +        non_kv = stats["allocated_bytes.all.current"] - allocated
@@ -6770,8 +6759,8 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +            )
 +        return self.weight_result
 +
-+    def load_and_transfer(self, log_dir, *, block_ids, generations, generation_epoch):
-+        self.start_live(log_dir, block_ids, generations, generation_epoch)
++    def load_and_transfer(self, log_dir=None, **snapshot):
++        self.start_live(log_dir, patching=True, **snapshot)
 +        result = self.sync_live()
 +        return {
 +            "ok": True,
@@ -6826,75 +6815,33 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +                "insufficient physical migration headroom"
 +            )
 +        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
-+            torch.cuda.reset_peak_memory_stats(self.worker.device)
-+        runner = self.runner
-+        context = runner.compilation_config.static_forward_context
-+        old_context = dict(context)
-+        old_config = runner.kv_cache_config
-+        old_names = old_config.kv_cache_groups[0].layer_names
-+        old_kv = dict(zip(sorted(old_names, key=_layer_index), runner.kv_caches))
-+        start, end = description["start_layer"], description["end_layer"]
-+        names = [f"model.layers.{i}.self_attn.attn" for i in range(start, end)]
-+        old_boundary = description["old_boundary"]
-+        moving = list(range(min(boundary, old_boundary), max(boundary, old_boundary)))
-+        source = 0 if boundary < old_boundary else 1
-+        spec = old_config.kv_cache_groups[0].kv_cache_spec
-+        # Reuse the native configuration planner for layer metadata.
-+        from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-+
-+        new_config = get_kv_cache_config_from_groups(
-+            self.config,
-+            [KVCacheGroupSpec(names, spec)],
-+            0,
-+            num_blocks=old_config.num_blocks,
-+        )
-+        new_layers = {}
-+        incoming = None
++            torch.accelerator.reset_peak_memory_stats(self.worker.device)
++        tx = self._plan(description)
++        spec = tx.old_config.kv_cache_groups[0].kv_cache_spec
++        context = self.runner.compilation_config.static_forward_context
 +        try:
-+            if self.stage != source:
-+                with (
-+                    set_current_vllm_config(self.config),
-+                    torch.device(self.worker.device),
-+                    set_default_torch_dtype(self.config.model_config.dtype),
-+                    torch.inference_mode(),
-+                ):
-+                    for index in moving:
-+                        new_layers[index] = LlamaDecoderLayer(
-+                            vllm_config=self.config, prefix=f"model.layers.{index}"
-+                        )
++            self._build_layers(tx)
++            tx.new_kv = {
++                name: tx.old_kv[name] for name in tx.new_context if name in tx.old_kv
++            }
++            if self.stage != tx.source:
 +                existing_ids = (
-+                    next(iter(old_kv.values()))._pp_reconfigure[0].block_slots
++                    next(iter(tx.old_kv.values()))._pp_reconfigure[0].block_slots
 +                )
 +                incoming = StackedKVCache(
-+                    [f"model.layers.{i}.self_attn.attn" for i in moving],
++                    [f"model.layers.{i}.self_attn.attn" for i in tx.moving],
 +                    spec,
 +                    0,
 +                    self.worker.device,
 +                    envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
 +                )
 +                incoming.add_blocks(sorted(existing_ids))
-+            new_context = {name: context[name] for name in names}
++                tx.new_kv.update(incoming.handles)
 +        finally:
-+            for name in set(context) - old_context.keys():
++            for name in set(context) - tx.old_context.keys():
 +                del context[name]
-+        new_kv = {name: old_kv[name] for name in names if name in old_kv}
-+        if incoming is not None:
-+            new_kv.update(incoming.handles)
-+        self.prepared = Prepared(
-+            boundary,
-+            old_boundary,
-+            old_context,
-+            new_context,
-+            list(self.model.layers),
-+            new_layers,
-+            old_kv,
-+            new_kv,
-+            old_config,
-+            new_config,
-+            moving,
-+            source,
-+            self.channel,
-+        )
++        tx.transport = self.channel
++        self.prepared = tx
 +        self.full_done = False
 +        self.applied = 0
 +        self.bytes_sent = 0
@@ -6902,7 +6849,9 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +        self.error = None
 +        self.finish = threading.Event()
 +        self.compute_intervals = []
-+        self.pending_compute_intervals = deque()
++        self.pending_compute_intervals: deque[
++            tuple[torch.cuda.Event, torch.cuda.Event]
++        ] = deque()
 +        self.communication_intervals = []
 +        self.patch_intervals = []
 +        self.patch_rounds = 0
@@ -6911,7 +6860,7 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +        self.gathered = None
 +        self.log_dir = None
 +        self.bitmap = DirtyBitmap(
-+            max(cache.numel() for cache in old_kv.values()) * spec.block_size
++            max(cache.numel() for cache in tx.old_kv.values()) * spec.block_size
 +        )
 +        return description
 +
@@ -7005,6 +6954,7 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +        self.compute_events[0].record()
 +
 +    def end_compute(self):
++        assert self.compute_events is not None
 +        self.compute_events[1].record()
 +        self.pending_compute_intervals.append(self.compute_events)
 +        self.compute_events = None
@@ -7299,12 +7249,9 @@ index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d
 +            communication_host_ms=dict(self.channel.timings_ms),
 +        )
 +        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
-+            result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
-+                self.worker.device
-+            )
-+            result["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(
-+                self.worker.device
-+            )
++            stats = torch.accelerator.memory_stats(self.worker.device)
++            result["peak_allocated_bytes"] = stats["allocated_bytes.all.peak"]
++            result["peak_reserved_bytes"] = stats["reserved_bytes.all.peak"]
 +        return result
 +
 +    def rollback(self):
@@ -8950,10 +8897,10 @@ index 0000000000000000000000000000000000000000..a8b63bcef726ec4d22e5c74c940e7de3
 +    }
 diff --git a/vllm/distributed/pp_reconfigure/worker.py b/vllm/distributed/pp_reconfigure/worker.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8625cb6465b250222d4d37346b152981be38695
+index 0000000000000000000000000000000000000000..f7edb8b2749690b85451b5c6f3434851a711e4a2
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/worker.py
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,483 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -9087,104 +9034,111 @@ index 0000000000000000000000000000000000000000..d8625cb6465b250222d4d37346b15298
 +            "transport": backend,
 +        }
 +
++    def _layer_weight_bytes(self):
++        exemplar = self.model.layers[self.model.start_layer]
++        return sum(t.numel() * t.element_size() for t in exemplar.state_dict().values())
++
++    def _plan(self, description) -> Prepared:
++        """Snapshot the current partition and plan its replacement at fixed capacity."""
++        from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
++
++        runner = self.runner
++        old_config = runner.kv_cache_config
++        group = old_config.kv_cache_groups[0]
++        old_names = sorted(group.layer_names, key=_layer_index)
++        start, end = description["start_layer"], description["end_layer"]
++        names = [f"model.layers.{i}.self_attn.attn" for i in range(start, end)]
++        new_config = get_kv_cache_config_from_groups(
++            self.config,
++            [KVCacheGroupSpec(names, group.kv_cache_spec)],
++            0,
++            num_blocks=old_config.num_blocks,
++        )
++        boundary = description["boundary"]
++        old_boundary = description["old_boundary"]
++        return Prepared(
++            boundary=boundary,
++            old_boundary=old_boundary,
++            old_context=dict(runner.compilation_config.static_forward_context),
++            new_context={},
++            old_layers=list(self.model.layers),
++            new_layers={},
++            old_kv=dict(zip(old_names, runner.kv_caches)),
++            new_kv={},
++            old_config=old_config,
++            new_config=new_config,
++            moving=list(
++                range(min(boundary, old_boundary), max(boundary, old_boundary))
++            ),
++            source=0 if boundary < old_boundary else 1,
++            transport=None,
++        )
++
++    def _build_layers(self, tx: Prepared):
++        if self.stage != tx.source:
++            from vllm.model_executor.models.llama import LlamaDecoderLayer
++
++            with (
++                set_current_vllm_config(self.config),
++                torch.device(self.worker.device),
++                set_default_torch_dtype(self.config.model_config.dtype),
++                torch.inference_mode(),
++            ):
++                for index in tx.moving:
++                    tx.new_layers[index] = LlamaDecoderLayer(
++                        vllm_config=self.config, prefix=f"model.layers.{index}"
++                    )
++        context = self.runner.compilation_config.static_forward_context
++        names = tx.new_config.kv_cache_groups[0].layer_names
++        tx.new_context = {name: context[name] for name in names}
++
 +    def prepare(self, boundary):
 +        description = self.describe(boundary)
 +        if self.prepared is not None:
 +            raise ValueError("a migration is already prepared")
-+        runner = self.runner
-+        context = runner.compilation_config.static_forward_context
-+        old_context = dict(context)
-+        old_config = runner.kv_cache_config
-+        old_names = old_config.kv_cache_groups[0].layer_names
-+        old_kv = dict(zip(sorted(old_names, key=_layer_index), runner.kv_caches))
-+        start, end = description["start_layer"], description["end_layer"]
-+        names = [f"model.layers.{i}.self_attn.attn" for i in range(start, end)]
-+        # Keep native layout and exact block capacity; never rebuild the pool.
-+        from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-+
-+        spec = old_config.kv_cache_groups[0].kv_cache_spec
-+        override = self.config.cache_config.num_gpu_blocks_override
-+        try:
-+            self.config.cache_config.num_gpu_blocks_override = old_config.num_blocks
-+            new_config = get_kv_cache_config_from_groups(
-+                self.config,
-+                [KVCacheGroupSpec(names, spec)],
-+                old_config.num_blocks * spec.page_size_bytes * len(names),
-+            )
-+        finally:
-+            self.config.cache_config.num_gpu_blocks_override = override
-+        old_boundary = description["old_boundary"]
-+        moving = list(range(min(boundary, old_boundary), max(boundary, old_boundary)))
-+        source = 0 if boundary < old_boundary else 1
++        tx = self._plan(description)
 +        # Retain the old allocation until all ranks have committed or rolled back.
 +        weight_bytes = 0
-+        if self.stage != source:
-+            exemplar = self.model.layers[self.model.start_layer]
-+            weight_bytes = len(moving) * sum(
-+                t.numel() * t.element_size() for t in exemplar.state_dict().values()
-+            )
++        if self.stage != tx.source:
++            weight_bytes = len(tx.moving) * self._layer_weight_bytes()
 +        free, _ = torch.accelerator.get_memory_info(self.worker.device)
 +        allocator_free = torch.accelerator.memory_reserved(
 +            self.worker.device
 +        ) - torch.accelerator.memory_allocated(self.worker.device)
-+        required = new_config.kv_cache_tensors[0].size + weight_bytes + (32 << 20)
++        required = tx.new_config.kv_cache_tensors[0].size + weight_bytes + (32 << 20)
 +        if required > free + allocator_free:
 +            raise ValueError(
 +                f"insufficient migration headroom: need {required}, "
 +                f"available {free + allocator_free}; lower --num-gpu-blocks-override"
 +            )
-+        new_layers = {}
++        runner = self.runner
++        context = runner.compilation_config.static_forward_context
 +        try:
-+            if self.stage != source:
-+                from vllm.model_executor.models.llama import LlamaDecoderLayer
-+
-+                with (
-+                    set_current_vllm_config(self.config),
-+                    torch.device(self.worker.device),
-+                    set_default_torch_dtype(self.config.model_config.dtype),
-+                    torch.inference_mode(),
-+                ):
-+                    for index in moving:
-+                        new_layers[index] = LlamaDecoderLayer(
-+                            vllm_config=self.config, prefix=f"model.layers.{index}"
-+                        )
-+            new_context = {name: context[name] for name in names}
-+            new_kv = allocate_kv_cache(
-+                new_config,
++            self._build_layers(tx)
++            tx.new_kv = allocate_kv_cache(
++                tx.new_config,
 +                self.worker.device,
 +                self.config.cache_config.get_resolved_kv_cache_layout(),
 +                getattr(runner, "kernel_block_sizes", None)
 +                or runner._kernel_block_sizes,
 +            )
-+            for name in names:
-+                if name in old_kv:
-+                    new_kv[name].copy_(old_kv[name])
++            for name in tx.new_context:
++                if name in tx.old_kv:
++                    tx.new_kv[name].copy_(tx.old_kv[name])
 +            torch.accelerator.synchronize(self.worker.device)
 +        finally:
 +            context.clear()
-+            context.update(old_context)
++            context.update(tx.old_context)
 +        backend = description["transport"]
-+        transport = NixlTransport() if backend == "nixl" else PPTransport()
-+        self.prepared = Prepared(
-+            boundary,
-+            old_boundary,
-+            old_context,
-+            new_context,
-+            list(self.model.layers),
-+            new_layers,
-+            old_kv,
-+            new_kv,
-+            old_config,
-+            new_config,
-+            moving,
-+            source,
-+            transport,
-+        )
++        tx.transport = NixlTransport() if backend == "nixl" else PPTransport()
++        self.prepared = tx
 +        description["weight_manifest"] = [
 +            (index, name, list(tensor.shape), str(tensor.dtype))
-+            for index in moving
++            for index in tx.moving
 +            for name, tensor in (
-+                self.model.layers[index] if self.stage == source else new_layers[index]
++                self.model.layers[index]
++                if self.stage == tx.source
++                else tx.new_layers[index]
 +            )
 +            .state_dict()
 +            .items()
@@ -9256,12 +9210,11 @@ index 0000000000000000000000000000000000000000..d8625cb6465b250222d4d37346b15298
 +                self.config,
 +                self.worker.device,
 +            )
-+            runner._init_kv_zero_meta()
 +        else:
 +            runner.attn_groups = []
 +            runner.initialize_attn_backend(config)
 +            runner.initialize_metadata_builders(config, runner._kernel_block_sizes)
-+            runner._init_kv_zero_meta()
++        runner._init_kv_zero_meta()
 +
 +    def commit(self):
 +        tx = self._transaction()
