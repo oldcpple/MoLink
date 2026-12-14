@@ -1631,19 +1631,19 @@ index 1ef40cde0cc096264559a992ebcbed28278a89b0..7685a7d66452c76ae6fc76fabd95d7df
 +    monkeypatch.setenv(name, override)
 +    assert getattr(envs, name) == expected
 diff --git a/tests/v1/core/test_async_scheduler.py b/tests/v1/core/test_async_scheduler.py
-index 7f256f025e6da1731542c42afd4538ef21c1ae98..1b7fc6bf35ece8cbe5612983d8602ee356894e28 100644
+index 7f256f025e6da1731542c42afd4538ef21c1ae98..9c3aa1d9ca3c5f76cdcd747776db3aeeded4cb6a 100644
 --- a/tests/v1/core/test_async_scheduler.py
 +++ b/tests/v1/core/test_async_scheduler.py
 @@ -314,6 +314,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
      request.num_output_placeholders = 1
  
      scheduler.perf_metrics = None
-+    scheduler._tpc_pred = False
++    scheduler._tpc = scheduler._tpc_pred = False
      scheduler.connector = None
      scheduler.ec_connector = None
      scheduler.structured_output_manager = Mock()
 diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
-index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bdd0cda060 100644
+index c630abe4f303e9682f8aa406c2f96f4a21641952..fd421a1f33816999d87ef263a18fcd8a23a4cdd1 100644
 --- a/tests/v1/core/test_scheduler.py
 +++ b/tests/v1/core/test_scheduler.py
 @@ -112,6 +112,43 @@ def test_scheduled_encoder_input_stats_disabled_without_log_stats(
@@ -1716,12 +1716,13 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bd
  
      # V2 model runner: all_token_ids is skipped entirely.
      scheduler.use_v2_model_runner = True
-@@ -274,6 +314,40 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
+@@ -274,6 +314,48 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
      assert cached.all_token_ids == {}
  
  
 +@pytest.mark.parametrize("mode", ["auto", "pred"])
-+def test_het_chunk_budget_preserves_decode(monkeypatch, mode):
++@pytest.mark.parametrize("urgent", [False, True])
++def test_het_chunk_budget_preserves_decode(monkeypatch, mode, urgent):
 +    """A mixed step keeps decode work while capping the shared prefill budget."""
 +    monkeypatch.setenv("HETVLLM_TPC", mode)
 +    monkeypatch.setenv("HETVLLM_TPC_ROW_MS", "1")
@@ -1742,6 +1743,9 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bd
 +            pooler_output=[],
 +        ),
 +    )
++    if urgent:
++        monkeypatch.setattr(decode, "_het_dec0", 0.0)
++        scheduler._tpc_fastlane = False
 +    for req in create_requests(num_requests=2, num_tokens=96, req_ids=["p0", "p1"]):
 +        scheduler.add_request(req)
 +    output = scheduler.schedule()
@@ -1749,7 +1753,11 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bd
 +    prefill_tokens = sum(
 +        n for rid, n in output.num_scheduled_tokens.items() if rid != "decode"
 +    )
-+    assert 0 < prefill_tokens <= 32
++    assert output.pp_hi is urgent
++    if urgent:
++        assert prefill_tokens == 0
++    else:
++        assert 0 < prefill_tokens <= 32
 +    assert output.total_num_scheduled_tokens <= 128
 +    assert output.het_rows == output.total_num_scheduled_tokens
 +
@@ -1757,7 +1765,7 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bd
  def test_schedule_partial_requests():
      """Test scheduling behavior with partial requests.
  
-@@ -6276,3 +6350,56 @@ def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str)
+@@ -6276,3 +6358,56 @@ def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str)
  
      assert output.num_scheduled_tokens[req_id] > 0
      assert not output.scheduled_encoder_inputs.get(req_id)
@@ -1858,10 +1866,10 @@ index a03718ab5a1508f111244b937d5a2728caf0391e..15d236bdbb448f990b45aa0d41eca82c
  # ---------------------------------------------------------------------------
 diff --git a/tests/v1/engine/test_molink_adaptive.py b/tests/v1/engine/test_molink_adaptive.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ecbe675e4e9f06bd636aaf584d5dd41fce6b28d4
+index 0000000000000000000000000000000000000000..d9946d2402911d7a186c2ec24640a6e302b658b7
 --- /dev/null
 +++ b/tests/v1/engine/test_molink_adaptive.py
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,372 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -2214,12 +2222,32 @@ index 0000000000000000000000000000000000000000..ecbe675e4e9f06bd636aaf584d5dd41f
 +    asyncio.run(scheduler.tick())
 +    assert scheduler.status()["replay_remaining"] == 0
 +    assert scheduler.latest["reason"] == "oracle_replay"
++
++
++@pytest.mark.parametrize("scale", [0, 1])
++def test_kv_throughput_skips_unused_batch_projection(state, scale, monkeypatch):
++    optimizer = PartitionOptimizer()
++    calls = []
++
++    def throughput(state, boundary, *, loads=None):
++        calls.append(loads)
++        return (100, 100, 0.01)
++
++    state = replace(state, saturated=False, preemptions=0)
++    monkeypatch.setattr(
++        "vllm.distributed.pp_reconfigure.adaptive.optimizer.BucketLoad",
++        lambda *a, **kw: pytest.fail("unused projection"),
++    )
++    optimizer.kv_throughput(
++        state, SimpleNamespace(throughput=throughput), 16, 100 if scale else 1, 30
++    )
++    assert calls == ([None] if scale else [])
 diff --git a/tests/v1/engine/test_molink_cache.py b/tests/v1/engine/test_molink_cache.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..76b5ea5c3fdba0e2e443186493bc405a7cbf9d71
+index 0000000000000000000000000000000000000000..b149d084e96ad4372c29e59416cd0200ee84c6b7
 --- /dev/null
 +++ b/tests/v1/engine/test_molink_cache.py
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,95 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -2294,12 +2322,33 @@ index 0000000000000000000000000000000000000000..76b5ea5c3fdba0e2e443186493bc405a
 +    assert config.kv_cache_tensors[0].size == 20 << 20
 +    config = get_kv_cache_config_from_groups(model, groups, budget, num_blocks=17)
 +    assert config.num_blocks == 17
++
++
++def test_zero_relocated_block_across_live_stacks():
++    from vllm.v1.worker.utils import KVBlockZeroer
++
++    spec = FullAttentionSpec(
++        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
++    )
++    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
++    cache = StackedKVCache(names, spec, 4, "cpu", stack_factor=2)
++    group = SimpleNamespace(kv_cache_spec=spec, kv_cache_group_id=0, layer_names=names)
++    context = {k: SimpleNamespace(kv_cache=v) for k, v in cache.handles.items()}
++    zeroer = KVBlockZeroer(torch.device("cpu"), [group], [16], context)
++    for name in names:
++        cache.block(name, 2).fill_(7)
++        cache.block(name, 3).fill_(8)
++    cache.remove_blocks([1])
++    zeroer.zero_block_ids([3])
++    for name in names:
++        assert torch.count_nonzero(cache.block(name, 3)) == 0
++        assert torch.all(cache.block(name, 2) == 7)
 diff --git a/tests/v1/engine/test_molink_communication.py b/tests/v1/engine/test_molink_communication.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..35a37d1a8321b8627861d4b28115f26adfa99472
+index 0000000000000000000000000000000000000000..94ba2b973babdabd4d6b7dea6ed4d66002cb2e30
 --- /dev/null
 +++ b/tests/v1/engine/test_molink_communication.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,174 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -2404,6 +2453,76 @@ index 0000000000000000000000000000000000000000..35a37d1a8321b8627861d4b28115f26a
 +    assert migration.rollback()["rolled_back"]
 +    assert migration.channel.state is MigrationCommState.IDLE
 +    assert migration.channel.group.pp_reconfigure_mutex is None
++
++
++def test_link_out_of_order_arrivals_and_repeated_wait(monkeypatch):
++    from vllm.distributed import pp_link
++
++    link = pp_link.PPLink()
++    first, (first_handle,), _ = link.recv_tensor_dict_async()
++    second, (second_handle,), _ = link.recv_tensor_dict_async()
++    messages = {1: {"step": 1}, 0: {"step": 0}}
++    monkeypatch.setattr(link, "next_message", messages.pop)
++    second_handle.wait()
++    assert first == {} and second == {"step": 1}
++    first_handle.wait()
++    first_handle.wait()
++    assert first == {"step": 0} and not messages
++
++
++def test_link_duplicate_ack_frees_window_once():
++    from vllm.distributed.pp_link import PPLink
++
++    link = PPLink()
++    msg = MagicMock(nbytes=32)
++    link.pending[5] = msg
++    link.unacked = 48
++    socket = MagicMock()
++    socket.recv.return_value = b'{"ack":"5"}'
++    for _ in range(2):
++        link._recv_frame("bwd_hi", socket)
++    assert link.unacked == 16 and not link.pending
++    msg.event.set.assert_called_once()
++
++
++@pytest.mark.parametrize("codec", ["bf16", "int8", "int4"])
++def test_link_codec_round_trip(codec):
++    from vllm.distributed.pp_link import _Codec
++
++    wire = _Codec(codec)
++    values = torch.linspace(-1, 1, 256, dtype=torch.bfloat16).view(2, 128)
++    scratch = torch.empty(wire.cpu_need(values.numel()), dtype=torch.uint8)
++    payload, metadata = wire.encode(values, scratch)
++    assert metadata["nbytes"] == payload.numel()
++    restored = wire.decode_gpu(payload, metadata, "cpu")
++    tolerance = {"bf16": 0, "int8": 0.012, "int4": 0.15}
++    torch.testing.assert_close(restored, values, rtol=0, atol=tolerance[codec])
++
++
++def test_link_pacing_wait_sends_one_header(monkeypatch):
++    from vllm.distributed import pp_link
++
++    link = pp_link.PPLink()
++    link.device = 0
++    link.sock["fwd_hi"] = socket = MagicMock()
++    msg = pp_link._OutMsg(b"header", [torch.zeros(8, dtype=torch.uint8)], 8, 0)
++    link.send_q = MagicMock()
++    link.send_q.get.side_effect = [msg, None]
++    link.send_q.get_nowait.side_effect = pp_link.queue.Empty
++    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
++    monkeypatch.setattr(pp_link, "_RATE", 4)
++    monkeypatch.setattr(pp_link, "_SLICE", 8)
++    monkeypatch.setattr(
++        pp_link,
++        "time",
++        SimpleNamespace(
++            perf_counter=MagicMock(side_effect=[0, 0, 1]), sleep=MagicMock()
++        ),
++    )
++    link._send_loop()
++    assert socket.send.call_count == 2
++    assert socket.send.call_args_list[0].args[0] == b"header"
++    assert bytes(socket.send.call_args_list[1].args[0]) == bytes(8)
 diff --git a/tests/v1/executor/test_multiproc_executor.py b/tests/v1/executor/test_multiproc_executor.py
 index 4ebaba5f1177f4f82c8bca8c613e68a294c0c93c..5e89f6909eea0c4a2cd0f2d4321fc03967e2ee30 100644
 --- a/tests/v1/executor/test_multiproc_executor.py
@@ -2625,10 +2744,13 @@ index 0291a3d0ae5d8a5339a427ad1b65c34a7139e3bf..d668817c890af228bdd31141f6ed87f8
      ) -> torch.Tensor:
 diff --git a/vllm/distributed/pp_link.py b/vllm/distributed/pp_link.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24dd69cff2
+index 0000000000000000000000000000000000000000..f2f9b7fe8038ab0d99479cc3b15c960e83f2ad2f
 --- /dev/null
 +++ b/vllm/distributed/pp_link.py
-@@ -0,0 +1,959 @@
+@@ -0,0 +1,917 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
 +"""hetvllm-fork (pp2): link-scheduled PP transport for the cross-machine hop.
 +
 +Replaces the NCCL isend/irecv tensor-dict path between pipeline stages with
@@ -2713,7 +2835,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +# the peer's ack: no WAN round trip per step), and the receiver frees its
 +# pinned staging buffer by event instead of a device-wide synchronize. 0 = old behaviour
 +# (stream sync before send, handle waits for the peer's ack, recv
-+# torch.cuda.synchronize()).
++# torch.accelerator.synchronize()).
 +_ASYNC_TX = os.environ.get("HETVLLM_PP_LINK_ASYNC", "1") == "1"
 +
 +_HWM = 256
@@ -2725,7 +2847,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +# step hint set by the worker before each send: (total_tok, n_reqs) of the
 +# batch whose boundary tensors are about to go on the wire. Used for the
 +# priority-lane decision without touching call signatures.
-+_STEP_HINT = (0, 0, None)
++_STEP_HINT: tuple[int, int, bool | None] = (0, 0, None)
 +
 +
 +def set_step_hint(total_tok: int, n_reqs: int, hi: bool | None = None) -> None:
@@ -2862,9 +2984,8 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +# ---------------------------------------------------------------------------
 +@dataclass
 +class _OutMsg:
-+    mid: int
 +    header: bytes
-+    payload: torch.Tensor  # flat uint8 (pinned scratch or cpu)
++    payload: list[torch.Tensor]
 +    nbytes: int
 +    prio: int
 +    event: threading.Event = field(default_factory=threading.Event)
@@ -2909,30 +3030,8 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +@dataclass
 +class _InMsg:
 +    header: dict
-+    buf: torch.Tensor | None = None
-+    event: threading.Event = field(default_factory=threading.Event)
-+    t_ready: float = 0.0  # wall time the message was fully reassembled
-+    base: torch.Tensor | None = None  # whole staging buffer (pool unit)
-+
-+    @property
-+    def nbytes(self) -> int:
-+        return int(self.header["nbytes"])
-+
-+
-+class _RecvFuture:
-+    """Lazy dict-of-tensors: wait() materializes GPU tensors (in arrival
-+    order). Returned by recv_tensor_dict_async; consumed by the model
-+    forward via AsyncIntermediateTensors's handle wait."""
-+
-+    def __init__(self, link: PPLink, sid: int):
-+        self.link = link
-+        self.sid = sid
-+        self.result: dict | None = None
-+
-+    def wait(self) -> dict:
-+        if self.result is None:
-+            self.result = self.link.next_message(self.sid)
-+        return self.result
++    base: torch.Tensor
++    t_ready: float
 +
 +
 +class _FillHandle:
@@ -2947,19 +3046,17 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +    per step and OOM'd the 3090s within ~20 s of prefill.
 +    """
 +
-+    __slots__ = ("_fut", "_out")
++    __slots__ = ("_link", "_sid", "_out")
 +
-+    def __init__(self, fut: _RecvFuture, out: dict):
-+        self._fut = fut
++    def __init__(self, link: PPLink, sid: int, out: dict):
++        self._link: PPLink | None = link
++        self._sid = sid
 +        self._out = out
 +
 +    def wait(self) -> None:
-+        fut = self._fut
-+        if fut is None:
-+            return
-+        self._out.update(fut.wait())
-+        fut.result = None  # the dict above is now the only owner
-+        self._fut = None
++        if self._link is not None:
++            self._out.update(self._link.next_message(self._sid))
++            self._link = None
 +
 +
 +class PPLink:
@@ -2969,15 +3066,13 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        self.ctx = None
 +        self.sock: dict = {}
 +        self.send_q: queue.Queue[_OutMsg | None] = queue.Queue()
-+        self.ack_q: queue.Queue[int] = queue.Queue()
 +        self.pending: dict[int, _OutMsg] = {}
 +        self.plock = threading.Lock()
 +        self.unacked = 0
-+        self.msg_id = 0
 +        self.send_sid = 0  # step id of the next message to send
 +        self.recv_sid = 0  # step id the next recv call expects
 +        self.in_ready: dict[int, _InMsg] = {}
-+        self._requeue = deque()
++        self._requeue: deque[_OutMsg] = deque()
 +        self.stats = {
 +            "sent_msg": 0,
 +            "sent_bytes": 0,
@@ -3000,7 +3095,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +    # ------------------------------------------------------------- setup
 +    def setup(self, stage: int, lane: int):
 +        self.stage, self.lane = stage, lane
-+        self.device = torch.cuda.current_device()
++        self.device = torch.accelerator.current_device_index()
 +        assert zmq is not None
 +        self.ctx = zmq.Context.instance()
 +        # attention-DP (tp=1, dp=2): each engine core's stage-0 rank runs its
@@ -3043,7 +3138,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        socks = self.sock
 +        for s in socks.values():
 +            s.setsockopt(zmq.RCVTIMEO, 50)
-+        done = set()
++        done: set[str] = set()
 +        deadline = time.time() + 120
 +        while len(done) < len(socks) and time.time() < deadline:
 +            for name, s in socks.items():
@@ -3069,7 +3164,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            raise TimeoutError("pp_link handshake failed")
 +
 +    # ------------------------------------------------------- engine API
-+    def _prio(self, nbytes: int) -> int:
++    def _prio(self) -> int:
 +        tok, reqs, hi = _STEP_HINT
 +        if hi is not None:
 +            return 0 if hi else 1
@@ -3130,7 +3225,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        for _ in range(_POOL_N * (2 if sender else 1)):
 +            pool.append(torch.empty(self._cap, dtype=torch.uint8, pin_memory=True))
 +
-+    def send_tensor_dict(self, tensor_dict: dict) -> list[MsgHandle]:
++    def send_tensor_dict(self, tensor_dict: dict) -> list[MsgHandle | _QueuedHandle]:
 +        from vllm.distributed.parallel_state import get_tp_group
 +
 +        tp = get_tp_group().world_size
@@ -3188,28 +3283,28 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            ready.record()
 +        else:
 +            torch.cuda.current_stream().synchronize()
-+        mid = self.msg_id
++        # The ACK id and step id advance together, but both keys are on the wire.
++        mid = self.send_sid
++        prio = self._prio()
 +        hdr = {
 +            "id": mid,
-+            "sid": self.send_sid,
-+            "prio": self._prio(total),
++            "sid": mid,
++            "prio": prio,
 +            "nbytes": total,
 +            "tensors": metas,
 +            "mg": 1 if merged else 0,
 +            "tok": _STEP_HINT[0],
 +        }
 +        msg = _OutMsg(
-+            mid,
 +            json.dumps(hdr).encode(),
-+            parts if parts else torch.empty(0, dtype=torch.uint8),
++            parts,
 +            total,
-+            hdr["prio"],
++            prio,
 +            ready=ready,
 +            bases=bases,
 +        )
 +        with self.plock:
 +            self.pending[mid] = msg
-+            self.msg_id += 1
 +            self.send_sid += 1
 +        self.send_q.put(msg)
 +        return [_QueuedHandle(msg) if _ASYNC_TX else MsgHandle(msg)]
@@ -3224,7 +3319,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        sid = self.recv_sid
 +        self.recv_sid += 1
 +        out: dict = {}
-+        return out, [_FillHandle(_RecvFuture(self, sid), out)], []
++        return out, [_FillHandle(self, sid, out)], []
 +
 +    def peek_ready(self, sid: int) -> tuple[bool, float]:
 +        """Is the message for step `sid` already fully reassembled?
@@ -3248,14 +3343,14 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        self.stats["net_wait_ms"] += (time.perf_counter() - t0) * 1000
 +        out = {}
 +        off = 0
-+        buf = m.buf
++        buf = m.base
 +        for tm in m.header["tensors"]:
 +            nb = tm["nbytes"]
 +            if nb == 0:
 +                continue
 +            seg = buf[off : off + nb]
 +            t = _CODEC_OBJ.decode_gpu(
-+                seg, tm, torch.device("cuda", torch.cuda.current_device())
++                seg, tm, torch.device("cuda", torch.accelerator.current_device_index())
 +            )
 +            if tm.get("sl"):
 +                from vllm.distributed.parallel_state import get_tp_group
@@ -3278,9 +3373,9 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            # exactly the pre-merge semantics, zero extra wire bytes.
 +            out["residual"] = torch.zeros_like(out["hidden_states"])
 +        self._tok_acc += int(m.header.get("tok", 0))
-+        base = m.base if m.base is not None and m.base.numel() >= (4 << 20) else None
++        base = buf if buf.numel() >= (4 << 20) else None
 +        if not _ASYNC_TX:
-+            torch.cuda.synchronize()
++            torch.accelerator.synchronize()
 +            if base is not None:
 +                self._pool_in.append(base)
 +        elif base is not None:
@@ -3330,7 +3425,7 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        (prefill) stream at slice boundaries. Each socket stays FIFO, so
 +        the receiver reassembles per socket without interleaving."""
 +        # event queries/syncs below run on this thread
-+        torch.cuda.set_device(self.device)
++        torch.accelerator.set_device_index(self.device)
 +        bucket = _RATE
 +        last = time.perf_counter()
 +        # active[prio] = [msg, cursor(si), cursor(so), off]
@@ -3367,38 +3462,35 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            # always proceed; pausing them would not free bytes). unacked
 +            # counts only bytes of messages already on the wire, so a big
 +            # enqueued message never blocks its own start.
-+            for prio in (0, 1):
-+                st = active[prio]
++            for st in active.values():
 +                if st is not None and st[3] == 0 and _WIN > 0 and self.unacked > _WIN:
 +                    t0 = time.time()
 +                    while self.unacked > _WIN:
-+                        self._drain_acks(0.0)
 +                        time.sleep(0.002)
 +                    self.stats["win_wait_s"] += time.time() - t0
 +            prio = self._pick(active)
 +            if prio is None:
 +                # every in-flight stream still waits for its D2H: block on
 +                # the oldest (nothing else could go on the wire meanwhile)
-+                for p in (0, 1):
-+                    if active[p] is not None:
-+                        active[p][0].ready.synchronize()
++                for pending in active.values():
++                    if pending is not None:
++                        pending[0].ready.synchronize()
 +                        break
 +                continue
 +            st = active[prio]
++            assert st is not None
 +            msg, si, so, off = st
 +            n = msg.nbytes
-+            if off == 0:
-+                self._dir_sock(msg.prio, forward=True).send(msg.header, zmq.SNDMORE)
-+            now = time.perf_counter()
 +            if _RATE > 0:
-+                bucket = min(bucket + (now - last) * _RATE, _RATE)
++                now = time.perf_counter()
++                bucket = min(bucket + (now - last) * _RATE, max(_RATE, _SLICE))
 +                last = now
 +                if bucket < _SLICE:
 +                    time.sleep((_SLICE - bucket) / _RATE)
 +                    continue
 +                bucket -= _SLICE
-+            else:
-+                last = now
++            if off == 0:
++                self._dir_sock(msg.prio, forward=True).send(msg.header, zmq.SNDMORE)
 +            take = min(_SLICE, n - off)
 +            frame = _slice_bytes(msg.payload, si, so, take)
 +            st[1], st[2] = _advance(msg.payload, si, so, take)
@@ -3419,7 +3511,6 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +                # decode messages used to leak theirs and pinned-alloc a
 +                # fresh 4 MiB buffer every step)
 +                self._pool_out.extend(msg.bases)
-+            self._drain_acks(0.0)
 +            self._stats_dump()
 +
 +    @staticmethod
@@ -3497,10 +3588,13 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        if "ack" in h:
 +            self._complete_ack(int(h["ack"]))
 +            return
-+        m = _InMsg(h)
-+        remaining = m.nbytes
-+        buf = self._scratch(self._pool_in, remaining) if remaining else None
-+        dst = buf.numpy() if buf is not None else None
++        size = remaining = int(h["nbytes"])
++        buf = (
++            self._scratch(self._pool_in, size)
++            if size
++            else torch.empty(0, dtype=torch.uint8)
++        )
++        dst = buf.numpy()
 +        off = 0
 +        while remaining > 0:
 +            got = next_frame(copy=False)
@@ -3509,15 +3603,9 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            dst[off : off + take] = np.frombuffer(got, dtype=np.uint8, count=take)
 +            off += take
 +            remaining -= take
-+        m.base = buf
-+        m.buf = (
-+            buf[: m.nbytes] if buf is not None else torch.empty(0, dtype=torch.uint8)
-+        )
-+        m.t_ready = time.time()
-+        m.event.set()
-+        self.in_ready[h["sid"]] = m
++        self.in_ready[h["sid"]] = _InMsg(h, buf, time.time())
 +        self.stats["recv_msg"] += 1
-+        self.stats["recv_bytes"] += m.nbytes
++        self.stats["recv_bytes"] += size
 +        self._stats_dump()
 +        self._dir_sock(0, forward=self.stage != _FROM_STAGE + 1).send(
 +            json.dumps({"ack": str(h["id"])}).encode()
@@ -3531,17 +3619,6 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +            if msg is not None:
 +                self.unacked -= msg.nbytes
 +                msg.event.set()
-+
-+    def _drain_acks(self, timeout: float):
-+        """Leftover ack-queue drain (acks are normally completed inline by
-+        the recv thread); kept so the send loop can still make progress
-+        if frames ever land here."""
-+        while True:
-+            try:
-+                mid = self.ack_q.get(timeout=timeout if timeout > 0 else 0.0)
-+            except queue.Empty:
-+                return
-+            self._complete_ack(mid)
 +
 +
 +def _slice_bytes(segs, si: int, so: int, take: int):
@@ -3590,13 +3667,22 @@ index 0000000000000000000000000000000000000000..75fa6d9a09aa15b7578207b167fb1a24
 +        return _LINK
 diff --git a/vllm/distributed/pp_reconfigure/__init__.py b/vllm/distributed/pp_reconfigure/__init__.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c87b73fe5f3a5e84eafbb7435531b0197f2334f1
+index 0000000000000000000000000000000000000000..76893486d5370eeba6518d35ca5da89e6856b7e7
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/__init__.py
-@@ -0,0 +1,3 @@
+@@ -0,0 +1,12 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Pipeline layer reconfiguration and online KV migration."""
++
++import os
++
++import vllm.envs as envs
++
++
++def resource_monitor_enabled() -> bool:
++    default = "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0"
++    return os.environ.get("HETVLLM_RESOURCE_MONITOR", default) == "1"
 diff --git a/vllm/distributed/pp_reconfigure/__main__.py b/vllm/distributed/pp_reconfigure/__main__.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..d8c330ccbd753081de2a8756a92439bfbd75a76f
@@ -3670,10 +3756,10 @@ index 0000000000000000000000000000000000000000..8ecd90765d6cb18996efacc0ed115618
 +"""Online PP placement, independent of the PipeLive migration implementation."""
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/model.py b/vllm/distributed/pp_reconfigure/adaptive/model.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e58c8e6c8
+index 0000000000000000000000000000000000000000..909332981ec2efd7733580c21efb518b35082581
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/model.py
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,567 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import hashlib
@@ -3796,7 +3882,9 @@ index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e
 +
 +    @staticmethod
 +    def _group_curves(values):
-+        curves = defaultdict(lambda: defaultdict(list))
++        curves: dict[tuple[int, str], dict[str, list[tuple[int, float]]]] = defaultdict(
++            lambda: defaultdict(list)
++        )
 +        for key, value in values.items():
 +            _, stage, layers, shape = key.split("/", 3)
 +            curves[int(stage), PerformanceModel._phase(shape)][shape].append(
@@ -3925,15 +4013,26 @@ index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e
 +            )
 +        return self._stage_cache[key]
 +
++    @staticmethod
++    def _pipeline_keys(boundary, load):
++        return f"{boundary}/{load.key}", load.key, load.phase
++
 +    def _pipeline_metric(self, state, boundary, load, metric, default):
-+        for suffix in (f"{boundary}/{load.key}", load.key, load.phase):
++        for suffix in self._pipeline_keys(boundary, load):
 +            value = self.predict(f"pipeline/{suffix}/{metric}", state.timestamp)
 +            if value is not None:
 +                return value
 +        return default
 +
 +    def calibrate_pipeline(self, state, loads, seconds, outputs, saturated, updated):
-+        measures = defaultdict(lambda: [0.0, 0.0])
++        measures: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
++
++        def record(load, metric, value, weight):
++            for suffix in self._pipeline_keys(state.boundary, load):
++                sample = measures[f"pipeline/{suffix}/{metric}"]
++                sample[0] += weight * value
++                sample[1] += weight
++
 +        for load in loads:
 +            stages = self.stage_times(state, state.boundary, load)
 +            if not all(stages):
@@ -3946,20 +4045,14 @@ index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e
 +            if load.serial_ms > 0:
 +                overhead = max(0, load.serial_ms - serial)
 +                weight = load.steps * (1 - load.pipeline_fraction)
-+                for suffix in (f"{state.boundary}/{load.key}", load.key, load.phase):
-+                    sample = measures[f"pipeline/{suffix}/overhead_ms"]
-+                    sample[0] += weight * overhead
-+                    sample[1] += weight
++                record(load, "overhead_ms", overhead, weight)
 +            if load.pipeline_ms > 0:
 +                hideable = serial - max(*stages, link)
 +                overlap = min(
 +                    1, max(0, (serial + overhead - load.pipeline_ms) / hideable)
 +                )
 +                weight = load.steps * load.pipeline_fraction
-+                for suffix in (f"{state.boundary}/{load.key}", load.key, load.phase):
-+                    sample = measures[f"pipeline/{suffix}/overlap"]
-+                    sample[0] += weight * overlap
-+                    sample[1] += weight
++                record(load, "overlap", overlap, weight)
 +        for key, (value, count) in measures.items():
 +            if count:
 +                self.update(key, value / count, updated)
@@ -4236,10 +4329,10 @@ index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e
 +        )
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/optimizer.py b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..00e80d30646d9482160d60fb7349b693d93652b5
+index 0000000000000000000000000000000000000000..850faa273b09467749dec801bb3d241a6747ca05
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,489 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import math
@@ -4330,31 +4423,32 @@ index 0000000000000000000000000000000000000000..00e80d30646d9482160d60fb7349b693
 +        )
 +        effective_batch = min(wanted_batch, max(0, capacity - 1) // blocks_per_request)
 +        scale = effective_batch / peak_batch
-+        adjusted = []
-+        for load in loads:
-+            # A candidate can admit wider batches when the current cache is the
-+            # bottleneck. Per-step token limits apply to both prefill and decode.
-+            ratio = min(
-+                scale,
-+                state.max_batch / load.batch,
-+                state.max_batch_tokens / load.tokens,
-+            )
-+            adjusted.append(
-+                BucketLoad(
-+                    load.steps,
-+                    max(1, load.batch * ratio),
-+                    load.context,
-+                    load.prefill * ratio,
-+                    load.decode * ratio,
-+                    load.outputs * ratio,
-+                    pipeline_fraction=load.pipeline_fraction,
++        if not scale:
++            prediction = (0, 0, 0)
++        elif scale == 1:
++            prediction = model.throughput(state, boundary)
++        else:
++            adjusted = []
++            for load in loads:
++                # A candidate can admit wider batches when the current cache is the
++                # bottleneck. Per-step token limits apply to both prefill and decode.
++                ratio = min(
++                    scale,
++                    state.max_batch / load.batch,
++                    state.max_batch_tokens / load.tokens,
 +                )
-+            )
-+        prediction = (
-+            model.throughput(state, boundary, loads=adjusted if scale != 1 else None)
-+            if scale
-+            else (0, 0, 0)
-+        )
++                adjusted.append(
++                    BucketLoad(
++                        load.steps,
++                        max(1, load.batch * ratio),
++                        load.context,
++                        load.prefill * ratio,
++                        load.decode * ratio,
++                        load.outputs * ratio,
++                        pipeline_fraction=load.pipeline_fraction,
++                    )
++                )
++            prediction = model.throughput(state, boundary, loads=adjusted)
 +        attempted = sum(load.batch * load.steps for load in loads)
 +        observed_preemption = min(1.0, state.preemptions / max(1, attempted))
 +        current_capacity = min(node.num_blocks for node in state.nodes)
@@ -5598,10 +5692,10 @@ index 0000000000000000000000000000000000000000..fa0ac2b5fa23adc092ee560b16baf9ab
 +        return not self.status()["enabled"] or request.request_id in self.admitted
 diff --git a/vllm/distributed/pp_reconfigure/cache.py b/vllm/distributed/pp_reconfigure/cache.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3dd491d508255af3fd2f85f5fc087c4cb64550f
+index 0000000000000000000000000000000000000000..50a454b4595f597bbd963485e28d56a642d561ef
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/cache.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,241 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Address-based KV storage in independently reclaimable layer-group slabs."""
@@ -5750,6 +5844,12 @@ index 0000000000000000000000000000000000000000..e3dd491d508255af3fd2f85f5fc087c4
 +        slab, offset = divmod(slot, self.layout.slots_per_slab)
 +        start = offset * self.layout.stack_bytes
 +        return slabs[slab][start : start + self.layout.stack_bytes]
++
++    def zero_blocks(self, block_ids):
++        for block_id in block_ids:
++            slot = self.block_slots[block_id]
++            for slabs in self.slabs.values():
++                self._stack(slabs, slot).zero_()
 +
 +    def block(self, name, block_id):
 +        group, layer = divmod(self.locations[name], self.stack_factor)
@@ -6085,10 +6185,10 @@ index 0000000000000000000000000000000000000000..5f557ce758c96a524d53ac3b340d7160
 +        return True
 diff --git a/vllm/distributed/pp_reconfigure/control.py b/vllm/distributed/pp_reconfigure/control.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8a2a1be0f30a8d4212924cd8244df9c29cfc15b
+index 0000000000000000000000000000000000000000..e9a6ba6a71136ad2b5b8b31865e6a69164a512fa
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/control.py
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,507 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -6123,6 +6223,12 @@ index 0000000000000000000000000000000000000000..b8a2a1be0f30a8d4212924cd8244df9c
 +    ):
 +        if workers[0].get(key) != workers[1].get(key):
 +            raise ValueError(f"pipeline workers disagree on {key}")
++
++
++def migration_limits(workers):
++    """Shared capacity during transfer and after retiring the source layers."""
++    final = min(w["max_final_blocks"] for w in workers)
++    return min(final, min(w["max_intermediate_blocks"] for w in workers)), final
 +
 +
 +class ReconfigurationController:
@@ -6253,12 +6359,8 @@ index 0000000000000000000000000000000000000000..b8a2a1be0f30a8d4212924cd8244df9c
 +                resize_restore = None
 +                online = all(w.get("online_reconfiguration") for w in descriptions)
 +                if online:
-+                    shrink = min(
-+                        min(w["max_intermediate_blocks"], w["max_final_blocks"])
-+                        for w in descriptions
-+                    )
-+                    resize_restore = min(w["max_final_blocks"] for w in descriptions)
-+                    if shrink < 2 or resize_restore < 2:
++                    shrink, resize_restore = migration_limits(descriptions)
++                    if shrink < 2:
 +                        raise ReconfigurationValidationError(
 +                            "insufficient memory for migration and null/live KV blocks"
 +                        )
@@ -6497,6 +6599,9 @@ index 0000000000000000000000000000000000000000..b8a2a1be0f30a8d4212924cd8244df9c
 +                        "inference_steps_during_migration": source_stats["steps"],
 +                    }
 +                    if history_bytes is not None:
++                        assert (
++                            weight_ready_ms is not None and history_ready_ms is not None
++                        )
 +                        patch_ms = sum(
 +                            end - start
 +                            for start, end in source_stats["patch_intervals_ms"]
@@ -7398,7 +7503,7 @@ index 0000000000000000000000000000000000000000..7a829e386d1eefe5da48e8d321ec8c1f
 +            raise ValueError("old resource cleanup has not started")
 diff --git a/vllm/distributed/pp_reconfigure/monitor.py b/vllm/distributed/pp_reconfigure/monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2d31dafe846e4c9015b4242fe84b4279ec9ff2f
+index 0000000000000000000000000000000000000000..b78ac7676be4dc508cc6b7cedbe9e5ba36341044
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/monitor.py
 @@ -0,0 +1,304 @@
@@ -7561,7 +7666,7 @@ index 0000000000000000000000000000000000000000..b2d31dafe846e4c9015b4242fe84b427
 +        properties = torch.cuda.get_device_properties(worker.device)
 +        total = properties.total_memory
 +        device_free, _ = torch.accelerator.get_memory_info(worker.device)
-+        stats = torch.cuda.memory_stats(worker.device)
++        stats = torch.accelerator.memory_stats(worker.device)
 +        allocated = stats["allocated_bytes.all.current"]
 +        reserved = stats["reserved_bytes.all.current"]
 +        reusable = allocator_reusable_bytes(stats)
@@ -9472,10 +9577,10 @@ index 0000000000000000000000000000000000000000..208f01a7cb5ee04c88d276fec2082cd4
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 diff --git a/vllm/entrypoints/serve/dev/molink/api_router.py b/vllm/entrypoints/serve/dev/molink/api_router.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1f07e1690bacaf624907a08b6422e46be358084
+index 0000000000000000000000000000000000000000..6a715790b9ffcabfff749ce1eded6d5db137ce52
 --- /dev/null
 +++ b/vllm/entrypoints/serve/dev/molink/api_router.py
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,321 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -9491,6 +9596,7 @@ index 0000000000000000000000000000000000000000..c1f07e1690bacaf624907a08b6422e46
 +from pydantic import BaseModel, StrictInt
 +
 +import vllm.envs as envs
++from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 +from vllm.distributed.pp_reconfigure.control import ReconfigurationController
 +from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 +
@@ -9527,7 +9633,7 @@ index 0000000000000000000000000000000000000000..c1f07e1690bacaf624907a08b6422e46
 +@router.get("/monitor")
 +async def monitor(request: Request):
 +    control = controller(request)
-+    monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
++    monitored = resource_monitor_enabled()
 +    version = control.version
 +    result = await control.state(include_workers=not monitored)
 +    if monitored:
@@ -9679,7 +9785,7 @@ index 0000000000000000000000000000000000000000..c1f07e1690bacaf624907a08b6422e46
 +                )
 +                if config.stack_size != envs.VLLM_PP_RECONFIGURE_STACK_SIZE:
 +                    raise ValueError("adaptive and runtime stack sizes must match")
-+                monitored = os.environ.get("HETVLLM_RESOURCE_MONITOR", "1") == "1"
++                monitored = resource_monitor_enabled()
 +                predictive = config.auto_schedule and mode not in (
 +                    "static",
 +                    "oracle-replay",
@@ -10712,7 +10818,7 @@ index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..a3b9e737ca732dac9de2291cc4dd7a89
      @classmethod
      def make_empty(cls) -> "SchedulerOutput":
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bbd4fc4fd7 100644
+index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..48c1db1ac9e685666a759d19aecb0752fbe23c41 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -1,12 +1,17 @@
@@ -10721,33 +10827,35 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
  import itertools
 +import json
 +import os
-+import pickle
  import time
  from collections import defaultdict, deque
  from collections.abc import Iterable
 +from contextlib import suppress
  from dataclasses import replace
++from multiprocessing.reduction import ForkingPickler
  from typing import Any
  
 +import vllm.envs as envs
  from vllm.compilation.cuda_graph import CUDAGraphStat
  from vllm.config import KVEventsConfig, VllmConfig
  from vllm.distributed.ec_transfer.ec_connector.base import (
-@@ -93,6 +98,13 @@ class Scheduler(SchedulerInterface):
+@@ -24,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
++from vllm.distributed.pp_reconfigure import resource_monitor_enabled
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+     RoutedExpertsManager,
+@@ -93,6 +99,7 @@ class Scheduler(SchedulerInterface):
          self.kv_events_config = vllm_config.kv_events_config
          self.parallel_config = vllm_config.parallel_config
          self.log_stats = log_stats
-+        self._molink_workload = (
-+            os.environ.get(
-+                "HETVLLM_RESOURCE_MONITOR",
-+                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-+            )
-+            == "1"
-+        )
++        self._molink_workload = resource_monitor_enabled()
          self.observability_config = vllm_config.observability_config
          self.spec_decode_metrics_level = (
              self.observability_config.per_request_spec_decode_metrics
-@@ -123,6 +135,115 @@ class Scheduler(SchedulerInterface):
+@@ -123,6 +130,115 @@ class Scheduler(SchedulerInterface):
              if self.scheduler_config.max_num_scheduled_tokens is not None
              else self.scheduler_config.max_num_batched_tokens
          )
@@ -10787,9 +10895,9 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +        #    their own hi micro-batch SUBMITTED BEFORE the chunk so
 +        #    stage 1 executes it first: the sampled-token feedback
 +        #    returns without waiting for the chunk's transfer + compute.
-+        self._tpc = os.environ.get("HETVLLM_TPC", "0") in ("auto", "pred")
-+        self._tpc_auto = os.environ.get("HETVLLM_TPC", "0") == "auto"
-+        self._tpc_pred = os.environ.get("HETVLLM_TPC", "0") == "pred"
++        mode = os.environ.get("HETVLLM_TPC", "0")
++        self._tpc = mode in ("auto", "pred")
++        self._tpc_pred = mode == "pred"
 +        self._tpc_split = os.environ.get("HETVLLM_TPC_SPLIT", "1") != "0"
 +        self._tpc_gate_ms = float(os.environ.get("HETVLLM_TPC_GATE_MS", "95") or 95)
 +        self._tpc_hi_t_ms = float(os.environ.get("HETVLLM_TPC_HI_T_MS", "-60") or -60)
@@ -10863,7 +10971,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
          self.max_model_len = vllm_config.model_config.max_model_len
          self.enable_kv_cache_events = (
              self.kv_events_config is not None
-@@ -205,6 +326,21 @@ class Scheduler(SchedulerInterface):
+@@ -205,6 +321,21 @@ class Scheduler(SchedulerInterface):
          # requests so that they can free the cached states for those requests.
          # This is flushed at the end of each scheduling step.
          self.finished_req_ids: set[str] = set()
@@ -10885,7 +10993,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
  
          # IDs of requests preempted since the last call to schedule().
          self.reset_preempted_req_ids: set[str] = set()
-@@ -377,6 +513,9 @@ class Scheduler(SchedulerInterface):
+@@ -377,6 +508,9 @@ class Scheduler(SchedulerInterface):
              # schedule() frees the blocks (async scheduling race).
              self._re_block_ids: dict[str, list[int]] = {}
  
@@ -10895,10 +11003,20 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
          self._pause_state: PauseState = PauseState.UNPAUSED
  
          # In-flight requests still prefilling (prefill chunks + in-progress
-@@ -498,7 +637,67 @@ class Scheduler(SchedulerInterface):
+@@ -498,7 +632,70 @@ class Scheduler(SchedulerInterface):
              num_new_tokens -= self.num_prefill_lookahead - remaining
          return max(num_new_tokens, 0)
  
++    def observe_migration_queue(self) -> None:
++        gate = self.migration_admission_gate
++        gate.observe(
++            sum(
++                r.request_id not in gate.admitted
++                for queue in (self.waiting, self.skipped_waiting)
++                for r in queue
++            )
++        )
++
 +    def begin_pp_generation_tracking(self) -> tuple[int, list[int]]:
 +        pool = self.kv_cache_manager.block_pool
 +        if pool.pp_generation_changes is not None:
@@ -10909,7 +11027,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +        if self.pp_diagnostics is not None:
 +            self.pp_diagnostics["generation_full_scans"] += 1
 +            self.pp_diagnostics["generation_payload_bytes"] += len(
-+                pickle.dumps(snapshot, protocol=pickle.HIGHEST_PROTOCOL)
++                ForkingPickler.dumps(snapshot, -1)
 +            )
 +        pool.pp_generation_changes = {}
 +        return self._pp_generation_epoch, snapshot
@@ -10926,7 +11044,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +        delta = (self._pp_generation_epoch, self._pp_generation_version, changes)
 +        if self.pp_diagnostics is not None:
 +            self.pp_diagnostics["generation_payload_bytes"] += len(
-+                pickle.dumps(delta, protocol=pickle.HIGHEST_PROTOCOL)
++                ForkingPickler.dumps(delta, -1)
 +            )
 +        return delta
 +
@@ -10951,19 +11069,12 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +
      def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
 +        started = time.perf_counter_ns() if self.pp_diagnostics is not None else 0
-+        gate = self.migration_admission_gate
-+        if gate.status()["enabled"]:
-+            gate.observe(
-+                sum(
-+                    r.request_id not in gate.admitted
-+                    for queue in (self.waiting, self.skipped_waiting)
-+                    for r in queue
-+                )
-+            )
++        if self.migration_admission_gate.status()["enabled"]:
++            self.observe_migration_queue()
          self.current_step += 1
          # NOTE(woosuk) on the scheduling algorithm:
          # There's no "decoding phase" nor "prefill phase" in the scheduler.
-@@ -522,6 +721,143 @@ class Scheduler(SchedulerInterface):
+@@ -522,6 +719,107 @@ class Scheduler(SchedulerInterface):
          spec = self.vllm_config.speculative_config
          draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
          input_budget = self.scheduler_config.max_num_batched_tokens
@@ -10986,41 +11097,34 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +                # trades ITL for drain speed instead of collapsing
 +                depth = 1 + min(4, len(self.waiting) // 8)
 +                token_budget = min(token_budget, n_dec + self._pp_net_chunk * depth)
-+        # pp2 TP-C: pick this step's micro-batch class. "hi" = decode rows +
-+        # small completions, "lo" = mid-prompt chunks. Alternation keeps the
-+        # decode cadence at one cycle (hi+lo) while lo chunks stream at the
-+        # net-aware cap. Without both workloads, steps stay unclassified.
-+        tpc_cls = None
++        # Both TP-C modes use the tightest raw and credit-adjusted decode budgets.
++        tpc_hi = False
 +        tpc_chunk_left: int | None = None
 +        if self._tpc:
-+
-+            def _rem(r: Request) -> int:
-+                return (
++            n_dec = 0
++            has_lo_work = bool(self.waiting)
++            now = time.monotonic()
++            raw_min: float | None = None
++            eff_min: float | None = None
++            for r in self.running:
++                remaining = (
 +                    r.num_tokens_with_spec
 +                    + r.num_output_placeholders
 +                    - r.num_computed_tokens
 +                )
-+
-+            n_dec = sum(1 for r in self.running if _rem(r) == 1)
++                if remaining != 1:
++                    has_lo_work |= remaining > 1
++                    continue
++                n_dec += 1
++                d0 = getattr(r, "_het_dec0", None)
++                if d0 is None:
++                    continue
++                slack = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
++                future = max(0, (r.max_tokens or 0) - r.num_output_tokens)
++                credit = slack + self._tpc_alpha * future * self._tpc_gate_ms
++                raw_min = slack if raw_min is None else min(raw_min, slack)
++                eff_min = credit if eff_min is None else min(eff_min, credit)
 +            if self._tpc_pred:
-+                # v3: deadline + measured-RTT driven. All times in ms.
-+                has_lo_work = bool(self.waiting) or any(
-+                    _rem(r) > 1 for r in self.running
-+                )
-+                now = time.monotonic()
-+                raw_min: float | None = None
-+                eff_min: float | None = None
-+                for r in self.running:
-+                    if _rem(r) != 1:
-+                        continue
-+                    d0 = getattr(r, "_het_dec0", None)
-+                    if d0 is None:
-+                        continue
-+                    s = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
-+                    fut = max(0, (r.max_tokens or 0) - r.num_output_tokens)
-+                    e = s + self._tpc_alpha * fut * self._tpc_gate_ms
-+                    raw_min = s if raw_min is None else min(raw_min, s)
-+                    eff_min = e if eff_min is None else min(eff_min, e)
 +                rt_d = self._rt_predict(n_dec) if n_dec else 0.0
 +                eps = self._tpc_eps()
 +                if self._tpc_pending_lo:
@@ -11031,7 +11135,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +                    if has_lo_work:
 +                        tpc_chunk_left = self._tpc_solve_chunk(n_dec, eff_min)
 +                    elif n_dec:
-+                        tpc_cls = "hi"
++                        tpc_hi = True
 +                elif n_dec and has_lo_work:
 +                    # latest-start heartbeat: a decode-only hi emitted now
 +                    # returns after rt_d (it jumps the wire and precedes
@@ -11053,61 +11157,32 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +                        > self._tpc_lo_starve_ms
 +                    )
 +                    if urgent and self._tpc_split:
-+                        tpc_cls = "hi"
++                        tpc_hi = True
 +                        if starved:
 +                            self._tpc_pending_lo = True
 +                    else:
 +                        tpc_chunk_left = self._tpc_solve_chunk(n_dec, eff_min)
 +                elif n_dec:
-+                    tpc_cls = "hi"
++                    tpc_hi = True
 +                # track how long lo work waits behind decode-only steps
-+                if tpc_cls == "hi" and has_lo_work:
++                if tpc_hi and has_lo_work:
 +                    if self._tpc_lo_wait_t is None:
 +                        self._tpc_lo_wait_t = now
 +                else:
 +                    self._tpc_lo_wait_t = None
-+            elif self._tpc_auto:
-+                # budgeted mixed batches: decode rows ride along with the
-+                # chunk; chunk rows sized by the tightest TPOT budget
-+                # (slack = gate*n_tok - elapsed). Requests may run a
-+                # temporary deficit ("credit" = slack + alpha * future
-+                # tokens * gate) since TPOT is an average over the whole
-+                # decode phase; the raw-slack heartbeat only fires once a
-+                # request actually dips below zero budget.
-+                has_lo_work = bool(self.waiting) or any(
-+                    _rem(r) > 1 for r in self.running
-+                )
-+                now = time.monotonic()
-+                raw: list[float] = []
-+                eff: list[float] = []
-+                for r in self.running:
-+                    if _rem(r) != 1:
-+                        continue
-+                    d0 = getattr(r, "_het_dec0", None)
-+                    if d0 is None:
-+                        continue
-+                    s = self._tpc_gate_ms * r.num_output_tokens - (now - d0) * 1000.0
-+                    raw.append(s)
-+                    fut = max(0, (r.max_tokens or 0) - r.num_output_tokens)
-+                    eff.append(s + self._tpc_alpha * fut * self._tpc_gate_ms)
-+                if raw:
-+                    if min(raw) <= self._tpc_hi_t_ms:
-+                        tpc_cls = "hi"
-+                    elif has_lo_work:
-+                        credit_cap = int(
-+                            (min(eff) - self._tpc_hi_t_ms)
-+                            / (self._tpc_spt * self._tpc_row_ms)
-+                        )
-+                        hard_cap = max(
-+                            self._tpc_min_rows, int(self._tpc_dip_ms / self._tpc_row_ms)
-+                        )
-+                        tpc_chunk_left = max(
-+                            self._tpc_min_rows, min(credit_cap, hard_cap)
-+                        )
++            elif raw_min is not None and eff_min is not None:
++                if raw_min <= self._tpc_hi_t_ms:
++                    tpc_hi = True
++                elif has_lo_work:
++                    credit_cap = int(
++                        (eff_min - self._tpc_hi_t_ms)
++                        / (self._tpc_spt * self._tpc_row_ms)
++                    )
++                    tpc_chunk_left = self._tpc_clamp_chunk(credit_cap)
          if self._pause_state == PauseState.PAUSED_ALL:
              # Do not schedule any requests when paused.
              token_budget = 0
-@@ -607,6 +943,32 @@ class Scheduler(SchedulerInterface):
+@@ -607,6 +905,20 @@ class Scheduler(SchedulerInterface):
                  num_new_tokens = self._mamba_block_aligned_split(
                      request, num_new_tokens
                  )
@@ -11116,31 +11191,19 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +            if tpc_chunk_left is not None and num_new_tokens > 1:
 +                num_new_tokens = min(num_new_tokens, tpc_chunk_left)
 +
-+            # pp2 TP-C: class filter. hi steps admit decode rows and chunks
-+            # that complete within the hi budget; lo steps admit everything
-+            # else (mid-prompt rows, large completions). Skipped requests
-+            # stay running and are picked up by the next step of their class.
-+            if tpc_cls is not None:
++            # A high-priority step admits decode and short prompt completions.
++            if tpc_hi and num_new_tokens > 1:
 +                completing = (
 +                    request.num_computed_tokens + num_new_tokens
 +                    >= request.num_tokens_with_spec + request.num_output_placeholders
 +                )
-+                if tpc_cls == "hi":
-+                    if num_new_tokens > 1 and not (
-+                        completing and num_new_tokens <= self._tpc_hi_rows
-+                    ):
-+                        req_index += 1
-+                        continue
-+                else:  # lo
-+                    if num_new_tokens <= 1 or (
-+                        completing and num_new_tokens <= self._tpc_hi_rows
-+                    ):
-+                        req_index += 1
-+                        continue
++                if not completing or num_new_tokens > self._tpc_hi_rows:
++                    req_index += 1
++                    continue
  
              # Schedule encoder inputs.
              encoder_inputs_to_schedule = None
-@@ -726,6 +1088,8 @@ class Scheduler(SchedulerInterface):
+@@ -726,6 +1038,8 @@ class Scheduler(SchedulerInterface):
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
              input_budget -= num_new_tokens + draft_slots
@@ -11149,7 +11212,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
              req_index += 1
  
              # Speculative decode related.
-@@ -772,7 +1136,16 @@ class Scheduler(SchedulerInterface):
+@@ -772,7 +1086,16 @@ class Scheduler(SchedulerInterface):
              assert len(scheduled_loras) <= self.lora_config.max_loras
  
          # Next, schedule the WAITING requests.
@@ -11162,12 +11225,12 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +        if (
 +            not preempted_reqs
 +            and self._pause_state == PauseState.UNPAUSED
-+            and (tpc_cls != "hi" or fastlane)
++            and (not tpc_hi or fastlane)
 +        ):
              step_skipped_waiting = create_request_queue(self.policy)
  
              while (self.waiting or self.skipped_waiting) and token_budget > 0:
-@@ -788,6 +1161,31 @@ class Scheduler(SchedulerInterface):
+@@ -788,6 +1111,31 @@ class Scheduler(SchedulerInterface):
                  assert request_queue is not None
  
                  request = request_queue.peek_request()
@@ -11176,7 +11239,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +                # admitted; any step bumps one small request ahead of a
 +                # long queue head (SJF for the tight short-class TTFT).
 +                if fastlane:
-+                    if tpc_cls == "hi" and request.num_tokens > self._tpc_hi_rows:
++                    if tpc_hi and request.num_tokens > self._tpc_hi_rows:
 +                        break
 +                    if request.num_tokens > self._tpc_hi_rows:
 +                        small = next(
@@ -11199,7 +11262,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
                  request_id = request.request_id
  
                  # try to promote blocked statuses while traversing skipped queue.
-@@ -997,6 +1395,12 @@ class Scheduler(SchedulerInterface):
+@@ -997,6 +1345,12 @@ class Scheduler(SchedulerInterface):
  
                      num_new_tokens = min(num_new_tokens, request_token_budget)
                      assert num_new_tokens > 0
@@ -11212,7 +11275,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
  
                      # Apply Mamba alignment before encoder caps.
                      if self.need_mamba_block_aligned_split:
-@@ -1179,6 +1583,8 @@ class Scheduler(SchedulerInterface):
+@@ -1179,6 +1533,8 @@ class Scheduler(SchedulerInterface):
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
                  input_budget -= num_new_tokens + draft_slots
@@ -11221,7 +11284,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  if pad_spec_decode:
-@@ -1332,6 +1738,7 @@ class Scheduler(SchedulerInterface):
+@@ -1332,6 +1688,7 @@ class Scheduler(SchedulerInterface):
                  scheduled_encoder_inputs
              )
  
@@ -11229,7 +11292,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
          scheduler_output = SchedulerOutput(
              scheduled_new_reqs=new_reqs_data,
              scheduled_cached_reqs=cached_reqs_data,
-@@ -1351,9 +1758,20 @@ class Scheduler(SchedulerInterface):
+@@ -1351,9 +1708,20 @@ class Scheduler(SchedulerInterface):
              new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
              has_sync_kv_loads=has_sync_kv_loads,
              kv_cache_block_copies=pending_kv_cache_block_copies,
@@ -11244,13 +11307,13 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
              kv_connector_block_state=kv_connector_block_state,
              num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
              ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
-+            pp_hi=(tpc_cls == "hi"),
++            pp_hi=tpc_hi,
 +            het_t_sched=time.monotonic(),
 +            het_rows=total_num_scheduled_tokens,
          )
  
          # NOTE(Kuntai): this function is designed for multiple purposes:
-@@ -1379,10 +1797,156 @@ class Scheduler(SchedulerInterface):
+@@ -1379,10 +1747,159 @@ class Scheduler(SchedulerInterface):
          if self.defer_block_free and total_num_scheduled_tokens > 0:
              self.sched_step_seq += 1
  
@@ -11275,7 +11338,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +
 +        if self._pp_trace_f is not None:
 +            try:
-+                rec = {
++                rec: dict[str, Any] = {
 +                    "t": round(time.time(), 4),
 +                    "step": self.current_step,
 +                    "sched_ms": round(
@@ -11293,8 +11356,8 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +                }
 +                if self._tpc:
 +                    rec |= {
-+                        "cls": tpc_cls,
-+                        "d": n_dec if self._tpc else 0,
++                        "cls": "hi" if tpc_hi else None,
++                        "d": n_dec,
 +                        "split": self._tpc_pending_lo,
 +                    }
 +                if self._tpc_pred:
@@ -11358,14 +11421,18 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +            - self._tpc_eps()
 +            - (self._rt_predict(d) if d else 0.0)
 +        )
-+        hard_cap = max(self._tpc_min_rows, int(self._tpc_dip_ms / self._tpc_row_ms))
 +        if budget <= 0.0:
 +            return self._tpc_min_rows
 +        rows = int((budget - self._rt_base) / max(0.02, self._rt_slope))
++        return self._tpc_clamp_chunk(rows)
++
++    def _tpc_clamp_chunk(self, rows: int) -> int:
++        hard_cap = int(self._tpc_dip_ms / self._tpc_row_ms)
 +        return max(self._tpc_min_rows, min(rows, hard_cap))
 +
 +    def _het_reload_ctrl(self) -> None:
 +        """Re-read the ctrl file only when its mtime changed."""
++        assert self._het_ctrl_path is not None
 +        try:
 +            mtime = os.stat(self._het_ctrl_path).st_mtime_ns
 +        except OSError:
@@ -11382,7 +11449,6 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
 +            # pp2 TP-C auto: runtime-tunable budget knobs (no restart).
 +            mode = data.get("mode")
 +            if mode in ("auto", "pred"):
-+                self._tpc_auto = mode == "auto"
 +                self._tpc_pred = mode == "pred"
 +                self._tpc_pending_lo = False
 +            sp = data.get("split")
@@ -11407,7 +11473,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
      def _build_kv_connector_meta(
          self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
      ) -> KVConnectorMetadata:
-@@ -1578,7 +2142,11 @@ class Scheduler(SchedulerInterface):
+@@ -1578,7 +2095,11 @@ class Scheduler(SchedulerInterface):
                  resumed_req_ids.add(req_id)
              if not self.use_v2_model_runner:  # noqa: SIM102
                  if req_id not in self.prev_step_scheduled_req_ids:
@@ -11420,7 +11486,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
              new_block_ids.append(
                  req_to_new_blocks[req_id].get_block_ids(allow_none=True)
              )
-@@ -1804,6 +2372,14 @@ class Scheduler(SchedulerInterface):
+@@ -1804,6 +2325,14 @@ class Scheduler(SchedulerInterface):
          scheduler_output: SchedulerOutput,
          model_runner_output: ModelRunnerOutput,
      ) -> dict[int, EngineCoreOutputs]:
@@ -11435,13 +11501,13 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bb
          sampled_token_ids = model_runner_output.sampled_token_ids
          logprobs = model_runner_output.logprobs
          prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
-@@ -1957,6 +2533,9 @@ class Scheduler(SchedulerInterface):
+@@ -1957,6 +2486,9 @@ class Scheduler(SchedulerInterface):
                  new_token_ids, stopped = self._update_request_with_output(
                      request, new_token_ids, is_stale=output_is_stale
                  )
 +                # pp2 TP-C auto: TPOT budget clock (first sampled token).
-+                if getattr(request, "_het_dec0", None) is None:
-+                    request._het_dec0 = time.monotonic()
++                if self._tpc and getattr(request, "_het_dec0", None) is None:
++                    request._het_dec0 = time.monotonic()  # type: ignore[attr-defined]
              elif request.pooling_params and pooler_output is not None:
                  # Pooling stops as soon as there is output.
                  request.status = RequestStatus.FINISHED_STOPPED
@@ -11458,7 +11524,7 @@ index 5ae9ee0cac83d5c1431b3fa83b44a524d3fa99a9..d070fa489c1d55578ebde408ba2fafca
  
  class EngineCoreOutputs(
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3ca10fe98 100644
+index c734e67229c128655c221974a400133ec2e5c0f9..24b13b56c9f3d5cc88c4c2c868374316e3bda840 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1,6 +1,7 @@
@@ -11477,7 +11543,15 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
  from typing import Any, TypeVar, cast, get_args
  
  import msgspec
-@@ -131,7 +133,43 @@ class EngineCore:
+@@ -27,6 +29,7 @@ from vllm.distributed import (
+     cleanup_dist_env_and_memory,
+     stateless_destroy_torch_distributed_process_group,
+ )
++from vllm.distributed.pp_reconfigure import resource_monitor_enabled
+ from vllm.envs import enable_envs_cache
+ from vllm.logger import init_logger
+ from vllm.logging_utils.dump_input import dump_engine_exception
+@@ -131,7 +134,37 @@ class EngineCore:
          self._weight_version = "default"
  
          # Setup Model.
@@ -11488,13 +11562,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        self._molink_migration_active = False
 +        self._molink_gate_active = False
 +        self._molink_window = None
-+        if (
-+            os.environ.get(
-+                "HETVLLM_RESOURCE_MONITOR",
-+                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-+            )
-+            == "1"
-+        ):
++        if resource_monitor_enabled():
 +            interval = float(os.environ.get("HETVLLM_RESOURCE_MONITOR_INTERVAL", "2"))
 +            if not math.isfinite(interval) or interval <= 0:
 +                raise ValueError(
@@ -11522,7 +11590,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
          self._pooler_config_logged = False
          if executor_fail_callback is not None:
              self.model_executor.register_failure_callback(executor_fail_callback)
-@@ -214,6 +252,19 @@ class EngineCore:
+@@ -214,6 +247,19 @@ class EngineCore:
          if self.batch_queue_size > 1:
              logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
              self.batch_queue = deque(maxlen=self.batch_queue_size)
@@ -11542,7 +11610,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
  
          self.is_ec_consumer = (
              vllm_config.ec_transfer_config is None
-@@ -240,6 +291,22 @@ class EngineCore:
+@@ -240,6 +286,22 @@ class EngineCore:
          self.aborts_queue = queue.Queue[list[str]]()
  
          self._idle_state_callbacks: list[Callable] = []
@@ -11565,7 +11633,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
  
          # Mark the startup heap as static so that it's ignored by GC.
          # Reduces pause times of oldest generation collections.
-@@ -622,6 +689,7 @@ class EngineCore:
+@@ -622,6 +684,7 @@ class EngineCore:
          engine_core_outputs = self.scheduler.update_from_output(
              scheduler_output, model_output
          )
@@ -11573,7 +11641,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
          self._attach_iteration_details(engine_core_outputs, iteration_details)
  
          return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
-@@ -724,6 +792,7 @@ class EngineCore:
+@@ -724,6 +787,7 @@ class EngineCore:
          engine_core_outputs = self.scheduler.update_from_output(
              scheduler_output, model_output
          )
@@ -11581,7 +11649,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
          self._attach_iteration_details(engine_core_outputs, iteration_details)
  
          # NOTE(nick): We can either handle the deferred tasks here or save
-@@ -768,6 +837,8 @@ class EngineCore:
+@@ -768,6 +832,8 @@ class EngineCore:
              self.model_executor.shutdown()
          if self.scheduler:
              self.scheduler.shutdown()
@@ -11590,65 +11658,63 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
  
          # Undo the gc.freeze() from __init__ so that the objects allocated
          # during engine startup (model weights, KV caches, etc.) become
-@@ -981,6 +1052,282 @@ class EngineCore:
+@@ -981,6 +1047,275 @@ class EngineCore:
      def set_weight_version(self, weight_version: str) -> None:
          self._weight_version = weight_version
  
++    @property
++    def _molink_scheduler(self):
++        from vllm.v1.core.sched.scheduler import Scheduler
++
++        return cast(Scheduler, self.scheduler)
++
 +    def molink_admission_gate(self, action="status", owner=None, timeout=10):
-+        gate = self.scheduler.migration_admission_gate
++        scheduler = self._molink_scheduler
++        gate = scheduler.migration_admission_gate
 +        if action != "status":
-+            gate.update(action, owner, timeout, self.scheduler.requests.values())
++            gate.update(action, owner, timeout, scheduler.requests.values())
 +        active = gate.status()["enabled"]
 +        if self._molink_gate_active and not active and self._molink_window:
 +            self._molink_window.reset()
 +        self._molink_gate_active = active
 +        if active:
-+            gate.observe(
-+                sum(
-+                    r.request_id not in gate.admitted
-+                    for queue in (
-+                        self.scheduler.waiting,
-+                        self.scheduler.skipped_waiting,
-+                    )
-+                    for r in queue
-+                )
-+            )
++            scheduler.observe_migration_queue()
++        running, waiting = scheduler.get_request_counts()
 +        return {
 +            **gate.status(),
 +            "output_counter": self.molink_output_counter(),
-+            "running_requests": len(self.scheduler.running),
-+            "waiting_requests": len(self.scheduler.waiting)
-+            + len(self.scheduler.skipped_waiting),
++            "running_requests": running,
++            "waiting_requests": waiting,
 +        }
 +
 +    def molink_migration_capacity(self, boundary):
-+        from vllm.distributed.pp_reconfigure.control import validate_workers
++        from vllm.distributed.pp_reconfigure.control import (
++            migration_limits,
++            validate_workers,
++        )
 +        from vllm.distributed.pp_reconfigure.resize import plan_resize
 +
 +        workers = self.molink_migrate("describe", boundary)
 +        validate_workers(workers)
-+        capacity = min(w["max_intermediate_blocks"] for w in workers)
-+        final = min(w["max_final_blocks"] for w in workers)
-+        pool = self.scheduler.kv_cache_manager.block_pool
-+        feasible = capacity >= 2 and final >= 2
++        capacity, _ = migration_limits(workers)
++        pool = self._molink_scheduler.kv_cache_manager.block_pool
++        feasible = capacity >= 2
 +        reason = "physical_capacity" if not feasible else "ready"
 +        if feasible:
 +            try:
-+                plan_resize(pool, min(capacity, final, pool.num_gpu_blocks))
++                plan_resize(pool, min(capacity, pool.num_gpu_blocks))
 +            except ValueError:
 +                feasible, reason = False, "referenced_kv_blocks"
 +        return {
 +            "feasible": feasible,
 +            "reason": reason,
 +            "workers": workers,
-+            "capacity": min(capacity, final),
++            "capacity": capacity,
 +            "num_blocks": pool.num_gpu_blocks,
 +        }
 +
 +    def molink_state(self, include_workers: bool = False) -> dict:
-+        from vllm.v1.core.sched.scheduler import Scheduler
-+
-+        scheduler = cast(Scheduler, self.scheduler)
++        scheduler = self._molink_scheduler
 +        manager = scheduler.kv_cache_manager
 +        pool = manager.block_pool
 +        state: dict[str, Any] = {
@@ -11675,7 +11741,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        if include_workers:
 +            from vllm.distributed.pp_reconfigure.monitor import with_active_kv
 +
-+            workers = self.collective_rpc("molink_monitor")
++            workers: list[dict] = self.collective_rpc("molink_monitor")
 +            state["workers"] = [
 +                with_active_kv(worker, max(0, state["used_blocks"] - 1))
 +                for worker in workers
@@ -11683,9 +11749,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        return state
 +
 +    def molink_diagnostics(self):
-+        from vllm.v1.core.sched.scheduler import Scheduler
-+
-+        scheduler = cast(Scheduler, self.scheduler)
++        scheduler = self._molink_scheduler
 +        return {
 +            "scheduler": scheduler.pp_diagnostics,
 +            "workers": self.collective_rpc("molink_diagnostics"),
@@ -11706,7 +11770,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        return self.molink_output_counter()
 +
 +    def molink_resource_state(self) -> dict:
-+        if self._molink_window is None:
++        if self._molink_window is None or self._molink_snapshot_dir is None:
 +            from vllm.distributed.pp_reconfigure.errors import (
 +                ReconfigurationValidationError,
 +            )
@@ -11753,7 +11817,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        }
 +
 +    def _molink_resource_counts(self):
-+        pool = self.scheduler.kv_cache_manager.block_pool
++        pool = self._molink_scheduler.kv_cache_manager.block_pool
 +        capacity = pool.num_gpu_blocks
 +        used = capacity - 1 - pool.get_num_free_blocks()
 +        return used, capacity, *self.scheduler.get_request_counts()
@@ -11786,8 +11850,6 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +            self._molink_resource_next = now + self._molink_resource_interval
 +
 +    def molink_migrate(self, action, boundary=None, log_dir=None):
-+        from vllm.v1.core.sched.scheduler import Scheduler
-+
 +        if action not in (
 +            "describe",
 +            "prepare_live",
@@ -11798,7 +11860,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +        ) and (self.scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue):
 +            raise ValueError("migration requires a completed keep pause")
 +        online = envs.VLLM_PP_RECONFIGURE_ONLINE
-+        scheduler = cast(Scheduler, self.scheduler)
++        scheduler = self._molink_scheduler
 +        if online and action in ("start_live", "start_history", "load_and_transfer"):
 +            from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
 +
@@ -11835,13 +11897,12 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
 +            commit_pool_resize,
 +            plan_resize,
 +        )
-+        from vllm.v1.core.sched.scheduler import Scheduler
 +
 +        if not envs.VLLM_PP_RECONFIGURE_ONLINE:
 +            raise ValueError(
 +                "KV resizing requires VLLM_PP_RECONFIGURE_ONLINE=1 at startup"
 +            )
-+        scheduler = cast(Scheduler, self.scheduler)
++        scheduler = self._molink_scheduler
 +        manager = scheduler.kv_cache_manager
 +        pool = manager.block_pool
 +        plan = plan_resize(pool, capacity)
@@ -11873,7 +11934,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
      def get_weight_version(self) -> str:
          """Return the latest committed weight version."""
          return self._weight_version
-@@ -1411,6 +1758,7 @@ class EngineCoreProc(EngineCore):
+@@ -1411,6 +1746,7 @@ class EngineCoreProc(EngineCore):
      def run_busy_loop(self):
          """Core busy loop of the EngineCore."""
          while self._handle_shutdown():
@@ -11881,7 +11942,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
              # 1) Poll the input queue until there is work to do.
              self._process_input_queue()
              # Publish request counts before and after GPU step to ensure freshness.
-@@ -1439,6 +1787,7 @@ class EngineCoreProc(EngineCore):
+@@ -1439,6 +1775,7 @@ class EngineCoreProc(EngineCore):
  
          waited = False
          while not self.has_work() and self.is_running():
@@ -11889,7 +11950,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
              # Notify callbacks waiting for engine to become idle.
              self._notify_idle_state_callbacks()
              if self.input_queue.empty():
-@@ -1450,7 +1799,15 @@ class EngineCoreProc(EngineCore):
+@@ -1450,7 +1787,15 @@ class EngineCoreProc(EngineCore):
                      waited = True
              block = self.process_input_queue_block
              try:
@@ -11906,7 +11967,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3
                  self._handle_client_request(*req)
              except queue.Empty:
                  break
-@@ -1616,6 +1973,12 @@ class EngineCoreProc(EngineCore):
+@@ -1616,6 +1961,12 @@ class EngineCoreProc(EngineCore):
          except Exception as e:
              logger.exception("Invocation of %s method failed", name)
              output.failure_message = f"Call to {name} method failed: {str(e)}"
@@ -11986,7 +12047,7 @@ index 0ee05328c9c54997eb54a34864a02d3b83a89636..4110fbdedaadc3c7a4c792975cfbc6be
  
          # Run model.
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741098e230f 100644
+index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..e9e6a915207df04384f200bbac457bed23eb0298 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
 @@ -3,13 +3,15 @@
@@ -12006,15 +12067,16 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
  
  import numpy as np
  import regex as re
-@@ -46,6 +48,7 @@ from vllm.distributed.parallel_state import (
+@@ -46,6 +48,8 @@ from vllm.distributed.parallel_state import (
      get_pp_group,
      get_tp_group,
  )
++from vllm.distributed.pp_reconfigure import resource_monitor_enabled
 +from vllm.distributed.pp_reconfigure.patching import live_sampling, live_step
  from vllm.distributed.weight_transfer import (
      WeightTransferEngine,
      WeightTransferEngineFactory,
-@@ -134,9 +137,48 @@ def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int
+@@ -134,9 +138,48 @@ def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int
      return torch_reserved
  
  
@@ -12063,7 +12125,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
      from vllm.v1.worker.gpu_model_runner import GPUModelRunner
  
  
-@@ -153,16 +195,19 @@ class AsyncIntermediateTensors(IntermediateTensors):
+@@ -153,16 +196,19 @@ class AsyncIntermediateTensors(IntermediateTensors):
          self._comm_handles = comm_handles
          self._comm_postprocess = comm_postprocess
          self._comm_waited = False
@@ -12083,7 +12145,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
          self._comm_waited = True
  
      def __getattribute__(self, name: str):
-@@ -219,6 +264,24 @@ class Worker(WorkerBase):
+@@ -219,6 +265,24 @@ class Worker(WorkerBase):
  
          # Device handles of the previous step's PP intermediate-tensor send.
          self._pp_send_work: list[Handle] = []
@@ -12108,7 +12170,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
  
          # Resolved lazily on first sleep/wake; persists worker-process state.
          self._sleep_mode_backend: SleepModeBackend | None = None
-@@ -346,6 +409,24 @@ class Worker(WorkerBase):
+@@ -346,6 +410,24 @@ class Worker(WorkerBase):
  
      @instrument(span_name="Init device")
      def init_device(self):
@@ -12133,7 +12195,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
          if self.device_config.device_type == "cuda":
              # This env var set by Ray causes exceptions with graph building.
              os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
-@@ -735,6 +816,12 @@ class Worker(WorkerBase):
+@@ -735,6 +817,12 @@ class Worker(WorkerBase):
              ),
          )
  
@@ -12146,17 +12208,11 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
          if self.model_config.enable_return_routed_experts:
              self.model_runner.init_routed_experts_capturer()
  
-@@ -746,6 +833,36 @@ class Worker(WorkerBase):
+@@ -746,6 +834,30 @@ class Worker(WorkerBase):
          ):
              self.model_runner._init_kv_zero_meta()
  
-+        if (
-+            os.environ.get(
-+                "HETVLLM_RESOURCE_MONITOR",
-+                "1" if envs.VLLM_PP_RECONFIGURE_ENABLED else "0",
-+            )
-+            == "1"
-+        ):
++        if resource_monitor_enabled():
 +            from vllm.distributed.pp_reconfigure.monitor import StageMonitor
 +            from vllm.distributed.pp_reconfigure.resource_monitor import ResourceMonitor
 +
@@ -12183,7 +12239,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
      @instrument(span_name="Warmup (GPU)")
      def compile_or_warm_up_model(self) -> CompilationTimes:
          warmup_sizes: list[int] = []
-@@ -1099,21 +1216,117 @@ class Worker(WorkerBase):
+@@ -1099,21 +1211,117 @@ class Worker(WorkerBase):
  
      @torch.inference_mode()
      @with_gpu_sync_check
@@ -12302,7 +12358,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
              self._pp_send_work = []
  
          intermediate_tensors = None
-@@ -1153,6 +1366,17 @@ class Worker(WorkerBase):
+@@ -1153,6 +1361,17 @@ class Worker(WorkerBase):
              }
  
          if forward_pass and not get_pp_group().is_first_rank:
@@ -12320,7 +12376,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
              tensor_dict, comm_handles, comm_postprocess = (
                  get_pp_group().irecv_tensor_dict(
                      all_gather_group=get_tp_group(),
-@@ -1165,20 +1389,77 @@ class Worker(WorkerBase):
+@@ -1165,20 +1384,77 @@ class Worker(WorkerBase):
                  comm_handles=comm_handles,
                  comm_postprocess=comm_postprocess,
              )
@@ -12398,7 +12454,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
                  return output
  
          assert isinstance(output, IntermediateTensors)
-@@ -1188,16 +1469,50 @@ class Worker(WorkerBase):
+@@ -1188,16 +1464,50 @@ class Worker(WorkerBase):
              and not get_pp_group().is_last_rank
          )
  
@@ -12453,7 +12509,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
          return None
  
      def take_draft_token_ids(self) -> DraftTokenIds | None:
-@@ -1233,7 +1548,14 @@ class Worker(WorkerBase):
+@@ -1233,7 +1543,14 @@ class Worker(WorkerBase):
                          self.profiler_config,
                          worker_name=trace_name,
                          local_rank=self.local_rank,
@@ -12469,7 +12525,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
                      )
                      logger.debug(
                          "Starting torch profiler with trace name: %s", trace_name
-@@ -1267,6 +1589,48 @@ class Worker(WorkerBase):
+@@ -1267,6 +1584,49 @@ class Worker(WorkerBase):
                      # Recreate it so the next profile_prefix is honored.
                      self.profiler = None
  
@@ -12490,6 +12546,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
 +
 +    def molink_diagnostics(self):
 +        snapshot = self.molink_monitor()
++        stats = torch.accelerator.memory_stats(self.device)
 +        live = getattr(self, "_pp_reconfigure", None)
 +        monitor = getattr(self, "_molink_resource_monitor", None)
 +        counters = (
@@ -12501,8 +12558,8 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
 +            "kv_logical_bytes": snapshot["kv_logical_bytes"],
 +            "kv_physical_bytes": snapshot["kv_physical_bytes"],
 +            "allocator_reserved_bytes": snapshot["torch_reserved_bytes"],
-+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
-+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
++            "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
++            "peak_reserved_bytes": stats["reserved_bytes.all.peak"],
 +            "monitor_samples": monitor.samples if monitor is not None else 0,
 +            "communication_state": live.channel.state.name
 +            if live is not None
@@ -12518,7 +12575,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
      def execute_dummy_batch(self) -> None:
          num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
          self.model_runner._dummy_run(num_tokens, uniform_decode=True)
-@@ -1432,6 +1796,8 @@ class Worker(WorkerBase):
+@@ -1432,6 +1792,8 @@ class Worker(WorkerBase):
              self.model_runner.reset_lora_state()
  
      def shutdown(self) -> None:
@@ -12528,7 +12585,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741
  
          # has_kv_transfer_group can be None during interpreter shutdown.
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index adf0127dbd20f67f4bab389a91a6b8929fca9b3c..a59c249c9133633d47b95d8a6aefb6fa8355ac4b 100644
+index adf0127dbd20f67f4bab389a91a6b8929fca9b3c..4fb1e5e07741cfdf374baa1375b005ae93a7a254 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
 @@ -10,6 +10,7 @@ from typing import Any
@@ -12557,18 +12614,16 @@ index adf0127dbd20f67f4bab389a91a6b8929fca9b3c..a59c249c9133633d47b95d8a6aefb6fa
                  dp = kv.data_ptr()
  
                  el = kv.element_size()
-@@ -219,6 +224,10 @@ class KVBlockZeroer:
+@@ -219,6 +224,8 @@ class KVBlockZeroer:
  
      def zero_block_ids(self, block_ids: list[int]) -> None:
          """Zero the KV cache memory for the given block IDs."""
 +        for pool in self._pp_reconfigure_pools:
-+            for block_id in block_ids:
-+                for stack in pool.stacks[block_id].values():
-+                    stack.zero_()
++            pool.zero_blocks(block_ids)
          if not block_ids or self._meta is None:
              return
          (
-@@ -391,6 +400,11 @@ def allocate_kv_cache(
+@@ -391,6 +398,11 @@ def allocate_kv_cache(
      if not kv_cache_config.kv_cache_tensors:
          return {}
  
@@ -12580,7 +12635,7 @@ index adf0127dbd20f67f4bab389a91a6b8929fca9b3c..a59c249c9133633d47b95d8a6aefb6fa
      sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
      assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
      raw_size = sizes.pop()
-@@ -656,6 +670,11 @@ def copy_kv_cache_blocks_inplace(
+@@ -656,6 +668,11 @@ def copy_kv_cache_blocks_inplace(
      seen: set[tuple[torch.device, int]] = set()
      copied_storages: set[tuple[torch.device, int]] = set()
      for cache in kv_caches:

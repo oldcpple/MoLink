@@ -5,61 +5,61 @@
  benchmarks/overheads/molink_serving.py                          | 225 +++++++
  benchmarks/overheads/molink_summary.py                          | 123 ++++
  docs/design/pp_reconfiguration.md                               | 262 ++++++++
- requirements/runtime-cu129.txt                                  | 204 ++++++
+ requirements/runtime-cu129.txt                                  | 204 +++++++
  scripts/serve.sh                                                | 127 ++++
  tests/test_envs.py                                              |  22 +
  tests/v1/core/test_async_scheduler.py                           |   1 +
- tests/v1/core/test_scheduler.py                                 | 131 +++-
+ tests/v1/core/test_scheduler.py                                 | 139 ++++-
  tests/v1/engine/test_admission_control.py                       |  31 +
- tests/v1/engine/test_molink_adaptive.py                         | 352 ++++++++++
- tests/v1/engine/test_molink_cache.py                            |  74 +++
- tests/v1/engine/test_molink_communication.py                    | 104 +++
+ tests/v1/engine/test_molink_adaptive.py                         | 372 +++++++++++
+ tests/v1/engine/test_molink_cache.py                            |  95 +++
+ tests/v1/engine/test_molink_communication.py                    | 174 ++++++
  tests/v1/executor/test_multiproc_executor.py                    |  22 +
  tests/v1/worker/test_gpu_worker.py                              |   9 +-
  vllm/distributed/parallel_state.py                              |  40 +-
- vllm/distributed/pp_link.py                                     | 959 ++++++++++++++++++++++++++++
- vllm/distributed/pp_reconfigure/__init__.py                     |   3 +
+ vllm/distributed/pp_link.py                                     | 917 ++++++++++++++++++++++++++++
+ vllm/distributed/pp_reconfigure/__init__.py                     |  12 +
  vllm/distributed/pp_reconfigure/__main__.py                     |  56 ++
  vllm/distributed/pp_reconfigure/adaptive/__init__.py            |   3 +
- vllm/distributed/pp_reconfigure/adaptive/model.py               | 560 ++++++++++++++++
- vllm/distributed/pp_reconfigure/adaptive/optimizer.py           | 488 ++++++++++++++
- vllm/distributed/pp_reconfigure/adaptive/runtime.py             | 697 ++++++++++++++++++++
+ vllm/distributed/pp_reconfigure/adaptive/model.py               | 567 +++++++++++++++++
+ vllm/distributed/pp_reconfigure/adaptive/optimizer.py           | 489 +++++++++++++++
+ vllm/distributed/pp_reconfigure/adaptive/runtime.py             | 697 +++++++++++++++++++++
  vllm/distributed/pp_reconfigure/adaptive/security.py            |  52 ++
  vllm/distributed/pp_reconfigure/admission.py                    | 101 +++
- vllm/distributed/pp_reconfigure/cache.py                        | 235 +++++++
- vllm/distributed/pp_reconfigure/communication.py                | 240 +++++++
- vllm/distributed/pp_reconfigure/control.py                      | 502 +++++++++++++++
+ vllm/distributed/pp_reconfigure/cache.py                        | 241 ++++++++
+ vllm/distributed/pp_reconfigure/communication.py                | 240 ++++++++
+ vllm/distributed/pp_reconfigure/control.py                      | 507 +++++++++++++++
  vllm/distributed/pp_reconfigure/errors.py                       |   7 +
- vllm/distributed/pp_reconfigure/live.py                         | 786 +++++++++++++++++++++++
+ vllm/distributed/pp_reconfigure/live.py                         | 786 ++++++++++++++++++++++++
  vllm/distributed/pp_reconfigure/monitor.py                      | 304 +++++++++
  vllm/distributed/pp_reconfigure/network_profile.py              |  80 +++
  vllm/distributed/pp_reconfigure/patching.py                     | 165 +++++
  vllm/distributed/pp_reconfigure/profile.py                      | 470 ++++++++++++++
  vllm/distributed/pp_reconfigure/resize.py                       |  66 ++
- vllm/distributed/pp_reconfigure/resource_monitor.py             |  68 ++
+ vllm/distributed/pp_reconfigure/resource_monitor.py             |  68 +++
  vllm/distributed/pp_reconfigure/transport.py                    | 125 ++++
- vllm/distributed/pp_reconfigure/weights.py                      | 173 +++++
- vllm/distributed/pp_reconfigure/worker.py                       | 483 ++++++++++++++
+ vllm/distributed/pp_reconfigure/weights.py                      | 173 ++++++
+ vllm/distributed/pp_reconfigure/worker.py                       | 483 +++++++++++++++
  vllm/entrypoints/launchers/api_server/routers.py                |  13 +-
  vllm/entrypoints/openai/completion/serving.py                   |  16 +
  vllm/entrypoints/serve/__init__.py                              |   4 +
  vllm/entrypoints/serve/dev/molink/__init__.py                   |   2 +
- vllm/entrypoints/serve/dev/molink/api_router.py                 | 320 ++++++++++
+ vllm/entrypoints/serve/dev/molink/api_router.py                 | 321 ++++++++++
  vllm/envs.py                                                    |  72 +++
- .../E=128,N=384,device_name=NVIDIA_GeForce_RTX_3090.json        | 174 +++++
- .../E=128,N=384,device_name=NVIDIA_GeForce_RTX_4090.json        | 174 +++++
+ .../E=128,N=384,device_name=NVIDIA_GeForce_RTX_3090.json        | 174 ++++++
+ .../E=128,N=384,device_name=NVIDIA_GeForce_RTX_4090.json        | 174 ++++++
  vllm/v1/attention/backends/triton_attn.py                       |  28 +-
  vllm/v1/attention/ops/triton_reshape_and_cache_flash.py         |  11 +
  vllm/v1/attention/ops/triton_unified_attention.py               |  16 +-
  vllm/v1/core/block_pool.py                                      |   7 +
- vllm/v1/core/kv_cache_utils.py                                  | 114 +++-
+ vllm/v1/core/kv_cache_utils.py                                  | 114 ++--
  vllm/v1/core/sched/output.py                                    |  18 +
- vllm/v1/core/sched/scheduler.py                                 | 583 ++++++++++++++++-
+ vllm/v1/core/sched/scheduler.py                                 | 536 +++++++++++++++-
  vllm/v1/engine/__init__.py                                      |   1 +
- vllm/v1/engine/core.py                                          | 367 ++++++++++-
+ vllm/v1/engine/core.py                                          | 355 ++++++++++-
  vllm/v1/engine/core_client.py                                   |  11 +-
  vllm/v1/executor/multiproc_executor.py                          |   9 +-
  vllm/v1/worker/gpu/model_runner.py                              |   6 +
- vllm/v1/worker/gpu_worker.py                                    | 380 ++++++++++-
- vllm/v1/worker/utils.py                                         |  19 +
- 64 files changed, 11243 insertions(+), 57 deletions(-)
+ vllm/v1/worker/gpu_worker.py                                    | 376 +++++++++++-
+ vllm/v1/worker/utils.py                                         |  17 +
+ 64 files changed, 11284 insertions(+), 57 deletions(-)
